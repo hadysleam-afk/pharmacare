@@ -234,7 +234,25 @@ async function users() {
         <button class="btn sm" data-pass="${u.id}">${icon('edit')} كلمة المرور</button>
         <button class="btn sm ${u.active ? 'danger' : ''}" data-toggle="${u.id}" data-active="${u.active}">${u.active ? 'تعطيل' : 'تفعيل'}</button>
       </div></td></tr>`).join('')}</tbody></table></div>
-    <p class="muted" style="margin-top:12px">البائع يبيع ويسجّل مرتجعات ويرى التنبيهات والعملاء فقط. المدير يدير المخزون والمشتريات والموردين والتقارير والمستخدمين.</p>`;
+    <p class="muted" style="margin-top:12px">البائع يبيع ويسجّل مرتجعات ويرى التنبيهات والعملاء فقط. المدير يدير المخزون والمشتريات والموردين والتقارير والمستخدمين.</p>
+    <div class="card" style="margin-top:16px"><h2>${icon('shield')} النسخ الاحتياطي</h2>
+      <p class="muted">نسخة كاملة من كل البيانات (أدوية، مخزون، فواتير، مستخدمين) في ملف واحد. نزّل نسخة دوريًا واحتفظ بها.</p>
+      <div class="row-actions"><button class="btn" id="dlBackup">${icon('down')} تنزيل نسخة احتياطية</button>
+      <button class="btn" id="upBackup">${icon('rotate')} استعادة من ملف</button>
+      <input type="file" id="backupFile" accept=".json" class="hidden"></div></div>`;
+  $('#dlBackup').onclick = () => download('/backup', 'pharmacare-backup-' + new Date().toISOString().slice(0, 10) + '.json').then(() => toast('تم تنزيل النسخة الاحتياطية')).catch((e) => toast(e.message, true));
+  $('#upBackup').onclick = () => $('#backupFile').click();
+  $('#backupFile').onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    confirmBox('استعادة النسخة الاحتياطية؟', 'سيتم استبدال كل البيانات الحالية بمحتوى الملف، وسيُطلب من الجميع تسجيل الدخول من جديد.', async () => {
+      try {
+        const data = JSON.parse(await f.text());
+        await api('/backup/restore', 'POST', data);
+        toast('تمت الاستعادة. سجّل الدخول من جديد');
+        setTimeout(logout, 1200);
+      } catch (err) { toast(err.message, true); }
+    });
+  };
   hydrateIcons(el);
   $('#newUser').onclick = () => {
     dialog('مستخدم جديد', `

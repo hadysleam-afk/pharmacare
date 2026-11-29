@@ -3,8 +3,17 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+// Baseline security headers for every response (API + static + downloads).
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+};
 const NEAR_DAYS = 60;
 const ROLES = ['admin', 'seller'];
 
@@ -22,7 +31,38 @@ const hashPassword = (password, salt) => crypto.pbkdf2Sync(String(password), sal
 const newSalt = () => crypto.randomBytes(16).toString('hex');
 
 function createApp({ db, adminUser, adminPassword }) {
-  const sessions = new Map(); // token -> { id, username, role }
+  const sessions = new Map(); // token -> { user: {id, username, role}, exp: epochMs }
+  const SESSION_TTL = 12 * 3600 * 1000; // 12 hours, sliding
+  const loginFails = new Map(); // ip -> { n, resetAt }
+  const LOGIN_MAX_FAILS = 10, LOGIN_WINDOW = 10 * 60 * 1000;
+
+  function clientIp(req) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    return fwd || (req.socket && req.socket.remoteAddress) || 'unknown';
+  }
+  function loginLimited(ip) {
+    const r = loginFails.get(ip);
+    if (!r) return false;
+    if (Date.now() > r.resetAt) { loginFails.delete(ip); return false; }
+    return r.n >= LOGIN_MAX_FAILS;
+  }
+  function loginFailed(ip) {
+    const r = loginFails.get(ip);
+    if (!r || Date.now() > r.resetAt) loginFails.set(ip, { n: 1, resetAt: Date.now() + LOGIN_WINDOW });
+    else r.n++;
+  }
+  function getSession(token) {
+    const s = sessions.get(token);
+    if (!s) return null;
+    if (s.exp < Date.now()) { sessions.delete(token); return null; }
+    s.exp = Date.now() + SESSION_TTL; // sliding renewal
+    return s.user;
+  }
+  setInterval(() => {
+    const now = Date.now();
+    for (const [t, s] of sessions) if (s.exp < now) sessions.delete(t);
+    for (const [ip, r] of loginFails) if (r.resetAt < now) loginFails.delete(ip);
+  }, 10 * 60 * 1000).unref();
 
   const q = (sql, ...p) => db.prepare(sql).all(...p);
   const one = (sql, ...p) => db.prepare(sql).get(...p);
@@ -64,7 +104,7 @@ function createApp({ db, adminUser, adminPassword }) {
       (SELECT MIN(expiry) FROM batches b WHERE b.medicine_id = m.id AND b.qty > 0 AND b.expiry >= ?) AS next_expiry
     FROM medicines m`;
 
-  function listMedicines(search) {
+  function listMedicines(search, limit) {
     const t = today();
     let sql = medicineSelect + ' WHERE m.active = 1';
     const params = [t, t, t];
@@ -72,7 +112,13 @@ function createApp({ db, adminUser, adminPassword }) {
       sql += ' AND (m.name LIKE ? OR m.generic LIKE ? OR m.barcode = ?)';
       params.push(`%${search}%`, `%${search}%`, search);
     }
-    return q(sql + ' ORDER BY m.name', ...params);
+    sql += ' ORDER BY m.name';
+    if (limit && isInt(limit) && limit > 0) { sql += ' LIMIT ?'; params.push(limit); }
+    return q(sql, ...params);
+  }
+  function findMedicineByBarcode(barcode) {
+    const t = today();
+    return one(medicineSelect + ' WHERE m.active = 1 AND m.barcode = ?', t, t, t, String(barcode || '').trim());
   }
 
   function validateMedicine(b) {
@@ -395,13 +441,320 @@ function createApp({ db, adminUser, adminPassword }) {
       rows.map((r) => [r.id, r.created_at, r.supplier || '', r.medicine, r.batch_no, r.expiry, r.qty, r.cost, round2(r.qty * r.cost)]));
   }
 
+
+  /* ---------- stock import (CSV / Excel) ---------- */
+  const IMPORT_HEADERS = ['الاسم', 'الاسم العلمي', 'التصنيف', 'الباركود', 'سعر البيع', 'حد التنبيه', 'الكمية', 'رقم التشغيلة', 'تاريخ الانتهاء', 'تكلفة الوحدة', 'المورد'];
+  const IMPORT_EXAMPLE = ['Paracetamol 500mg', 'Paracetamol', 'مسكنات', '6221000000017', '15', '20', '100', 'B-1001', addDays(365), '9.5', 'المتحدة للأدوية'];
+  const HEADER_ALIASES = {
+    name: ['الاسم', 'اسم الدواء', 'الصنف', 'name'],
+    generic: ['الاسم العلمي', 'generic'],
+    category: ['التصنيف', 'category'],
+    barcode: ['الباركود', 'barcode'],
+    price: ['سعر البيع', 'السعر', 'price'],
+    min_stock: ['حد التنبيه', 'الحد الأدنى', 'الحد الأدنى للمخزون', 'min_stock'],
+    qty: ['الكمية', 'qty', 'quantity'],
+    batch_no: ['رقم التشغيلة', 'التشغيلة', 'رقم التشغيله', 'batch', 'batch_no'],
+    expiry: ['تاريخ الانتهاء', 'الصلاحية', 'تاريخ الصلاحية', 'expiry'],
+    cost: ['تكلفة الوحدة', 'التكلفة', 'cost'],
+    supplier: ['المورد', 'supplier'],
+  };
+  const normHeader = (h) => String(h || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  function mapHeaders(headerRow) {
+    const idx = {};
+    headerRow.forEach((h, i) => {
+      const n = normHeader(h);
+      for (const [key, aliases] of Object.entries(HEADER_ALIASES)) {
+        if (idx[key] === undefined && aliases.some((a) => normHeader(a) === n)) idx[key] = i;
+      }
+    });
+    return idx;
+  }
+
+  function parseCsvText(text) {
+    text = String(text || '').replace(/^﻿/, '');
+    const firstLine = text.slice(0, text.indexOf('\n') < 0 ? text.length : text.indexOf('\n'));
+    const delim = [';', ',', '\t'].map((d) => [d, firstLine.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+    const rows = []; let row = [], field = '', inQ = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQ) {
+        if (ch === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else inQ = false; }
+        else field += ch;
+      } else if (ch === '"') inQ = true;
+      else if (ch === delim) { row.push(field); field = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(field); field = '';
+        if (row.some((c) => c.trim() !== '')) rows.push(row);
+        row = [];
+      } else field += ch;
+    }
+    row.push(field);
+    if (row.some((c) => c.trim() !== '')) rows.push(row);
+    return rows;
+  }
+
+  function xmlUnescape(t) {
+    return String(t).replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (m, g) => {
+      if (g === 'amp') return '&'; if (g === 'lt') return '<'; if (g === 'gt') return '>';
+      if (g === 'quot') return '"'; if (g === 'apos') return "'";
+      return String.fromCodePoint(g[0] === '#' ? (g[1] === 'x' ? parseInt(g.slice(2), 16) : parseInt(g.slice(1), 10)) : 0);
+    });
+  }
+  // Minimal .xlsx reader: zip container + shared strings + first worksheet. No external deps.
+  function readZipEntries(buf) {
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new HttpError(400, 'ملف Excel غير صالح');
+    const count = buf.readUInt16LE(eocd + 10);
+    let off = buf.readUInt32LE(eocd + 16);
+    const files = new Map();
+    for (let i = 0; i < count; i++) {
+      if (buf.readUInt32LE(off) !== 0x02014b50) break;
+      const method = buf.readUInt16LE(off + 10), csize = buf.readUInt32LE(off + 20);
+      const nlen = buf.readUInt16LE(off + 28), elen = buf.readUInt16LE(off + 30), clen = buf.readUInt16LE(off + 32);
+      const lho = buf.readUInt32LE(off + 42);
+      const name = buf.slice(off + 46, off + 46 + nlen).toString('utf8');
+      const lnlen = buf.readUInt16LE(lho + 26), lelen = buf.readUInt16LE(lho + 28);
+      const dataStart = lho + 30 + lnlen + lelen;
+      const raw = buf.slice(dataStart, dataStart + csize);
+      files.set(name, method === 8 ? zlib.inflateRawSync(raw) : raw);
+      off += 46 + nlen + elen + clen;
+    }
+    return files;
+  }
+  function colIndex(ref) {
+    let n = 0;
+    for (const ch of ref) { if (ch >= 'A' && ch <= 'Z') n = n * 26 + (ch.charCodeAt(0) - 64); else break; }
+    return n - 1;
+  }
+  function parseXlsx(buf) {
+    const files = readZipEntries(buf);
+    let shared = [];
+    if (files.has('xl/sharedStrings.xml')) {
+      const xml = files.get('xl/sharedStrings.xml').toString('utf8');
+      shared = [...xml.matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) =>
+        [...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((t) => xmlUnescape(t[1])).join(''));
+    }
+    const sheetName = files.has('xl/worksheets/sheet1.xml') ? 'xl/worksheets/sheet1.xml'
+      : [...files.keys()].find((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k));
+    if (!sheetName) throw new HttpError(400, 'لم يتم العثور على ورقة عمل في ملف Excel');
+    const xml = files.get(sheetName).toString('utf8');
+    const rows = [];
+    for (const rm of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+      const row = [];
+      for (const cm of rm[1].matchAll(/<c\s+([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+        const attrs = cm[1], inner = cm[2] || '';
+        const refM = /r="([A-Z]+\d+)"/.exec(attrs);
+        const ci = refM ? colIndex(refM[1]) : row.length;
+        const tM = /t="([^"]+)"/.exec(attrs);
+        const t = tM ? tM[1] : 'n';
+        let v = '';
+        if (t === 'inlineStr') {
+          const tm = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner);
+          v = tm ? xmlUnescape(tm[1]) : '';
+        } else {
+          const vm = /<v>([\s\S]*?)<\/v>/.exec(inner);
+          const raw = vm ? vm[1] : '';
+          v = t === 's' ? (shared[Number(raw)] ?? '') : xmlUnescape(raw);
+        }
+        row[ci] = String(v);
+      }
+      if (row.some((c) => String(c ?? '').trim() !== '')) rows.push(row.map((c) => String(c ?? '')));
+    }
+    return rows;
+  }
+
+  // Excel serial day -> YYYY-MM-DD (Excel epoch 1899-12-30). Only applied to the expiry column.
+  function excelSerialDate(n) {
+    return new Date(Math.round((n - 25569) * 86400000)).toISOString().slice(0, 10);
+  }
+  function normalizeExpiry(v) {
+    const s = String(v ?? '').trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    let m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(s);
+    if (m) { // DD/MM/YYYY (the common Arabic-locale format)
+      const d = new Date(Date.UTC(+m[3], +m[2] - 1, +m[1]));
+      return d.toISOString().slice(0, 10);
+    }
+    if (/^\d+(\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (n > 20000 && n < 80000) return excelSerialDate(n);
+    }
+    return s;
+  }
+
+  function rowsFromImportFile(filename, contentB64) {
+    let buf;
+    try { buf = Buffer.from(String(contentB64 || ''), 'base64'); } catch { throw new HttpError(400, 'تعذر قراءة الملف'); }
+    if (!buf || !buf.length) throw new HttpError(400, 'الملف فارغ');
+    if (buf.length > 4 * 1024 * 1024) throw new HttpError(400, 'الملف أكبر من 4 ميجابايت');
+    const lower = String(filename || '').toLowerCase();
+    if (lower.endsWith('.xls')) throw new HttpError(400, 'صيغة .xls القديمة غير مدعومة. في Excel: ملف ← حفظ باسم ← xlsx أو CSV UTF-8');
+    const rows = lower.endsWith('.xlsx') ? parseXlsx(buf) : parseCsvText(buf.toString('utf8'));
+    if (!rows.length) throw new HttpError(400, 'الملف لا يحتوي على صفوف');
+    return rows;
+  }
+
+  function importStock(rows, commit) {
+    if (!Array.isArray(rows)) throw new HttpError(400, 'تنسيق غير صحيح');
+    if (rows.length > 5000) throw new HttpError(400, 'الحد الأقصى 5000 صف في المرة الواحدة');
+    const idx = mapHeaders(rows[0]);
+    if (idx.name === undefined) throw new HttpError(400, 'لم يتم العثور على عمود "الاسم". نزّل القالب الجاهز واستخدمه');
+    const get = (r, k) => (idx[k] === undefined ? '' : String(r[idx[k]] ?? '').trim());
+    const dataRows = rows.slice(1);
+    const results = [];
+    const planned = [];
+    dataRows.forEach((r, i) => {
+      const line = i + 2;
+      const rec = {
+        name: get(r, 'name'), generic: get(r, 'generic'), category: get(r, 'category'),
+        barcode: get(r, 'barcode'), price: get(r, 'price'), min_stock: get(r, 'min_stock'),
+        qty: get(r, 'qty'), batch_no: get(r, 'batch_no'), expiry: normalizeExpiry(get(r, 'expiry')),
+        cost: get(r, 'cost'), supplier: get(r, 'supplier'),
+      };
+      if (!Object.values(rec).some((v) => v !== '')) return; // skip blank lines
+      const fail = (message) => results.push({ row: line, name: rec.name || '—', status: 'error', message });
+      try {
+        if (!rec.name) return fail('اسم الدواء مطلوب');
+        const existing = rec.barcode
+          ? one('SELECT * FROM medicines WHERE barcode = ? AND active = 1', rec.barcode)
+          : one('SELECT * FROM medicines WHERE name = ? AND active = 1', rec.name);
+        let med;
+        if (existing) {
+          const upd = {
+            name: existing.name, generic: rec.generic || existing.generic, category: rec.category || existing.category,
+            barcode: existing.barcode, price: rec.price === '' ? existing.price : Number(rec.price),
+            min_stock: rec.min_stock === '' ? existing.min_stock : Number(rec.min_stock),
+          };
+          if (!Number.isFinite(upd.price) || upd.price < 0) return fail('سعر البيع غير صحيح');
+          if (!isInt(upd.min_stock) || upd.min_stock < 0) return fail('حد التنبيه غير صحيح');
+          med = { id: existing.id, isNew: false, data: upd };
+        } else {
+          if (rec.price === '') return fail('سعر البيع مطلوب لدواء جديد');
+          med = { id: null, isNew: true, data: validateMedicine(rec) };
+        }
+        let batch = null;
+        if (rec.qty !== '' || rec.expiry !== '' || rec.cost !== '') {
+          if (rec.qty === '' || rec.expiry === '') return fail('التشغيلة تحتاج الكمية وتاريخ الانتهاء معًا');
+          const qn = Number(rec.qty);
+          if (!isInt(qn) || qn <= 0) return fail('الكمية لازم تكون رقمًا صحيحًا أكبر من صفر');
+          if (!isDate(rec.expiry)) return fail('تاريخ الانتهاء غير صحيح. الصيغة YYYY-MM-DD');
+          if (rec.expiry < today()) return fail('تاريخ الانتهاء في الماضي');
+          const cn = rec.cost === '' ? 0 : Number(rec.cost);
+          if (!Number.isFinite(cn) || cn < 0) return fail('تكلفة الوحدة غير صحيحة');
+          batch = { qty: rec.qty, expiry: rec.expiry, cost: rec.cost, batch_no: rec.batch_no, supplier: rec.supplier };
+        }
+        planned.push({ line, rec, med, batch });
+      } catch (e) {
+        fail(e instanceof HttpError ? e.message : 'خطأ في الصف');
+      }
+    });
+    if (commit) {
+      tx(() => {
+        for (const p of planned) {
+          let medId = p.med.id;
+          if (p.med.isNew) {
+            const d = p.med.data;
+            try {
+              medId = Number(run('INSERT INTO medicines (name, generic, category, barcode, price, min_stock) VALUES (?,?,?,?,?,?)',
+                d.name, d.generic, d.category, d.barcode, d.price, d.min_stock).lastInsertRowid);
+            } catch (e) {
+              if (/UNIQUE/.test(e.message)) throw new HttpError(409, `الباركود ${d.barcode} مستخدم لدواء آخر (صف ${p.line})`);
+              throw e;
+            }
+          } else {
+            const d = p.med.data;
+            run('UPDATE medicines SET generic=?, category=?, price=?, min_stock=? WHERE id=?',
+              d.generic, d.category, d.price, d.min_stock, medId);
+          }
+          if (p.batch) insertBatch(medId, p.batch, { supplierId: p.batch.supplier ? findOrCreateSupplier(p.batch.supplier) : null });
+          p.medId = medId;
+        }
+      });
+    }
+    for (const p of planned) {
+      const parts = [];
+      if (p.med.isNew) parts.push(commit ? 'تمت إضافة الدواء' : 'دواء جديد سيُضاف');
+      else parts.push(commit ? 'تم تحديث الدواء' : 'دواء موجود سيُحدَّث');
+      if (p.batch) parts.push(commit ? `تشغيلة ${Number(p.batch.qty)} وحدة` : `تشغيلة ${Number(p.batch.qty)} وحدة ستُضاف`);
+      results.push({ row: p.line, name: p.rec.name, status: p.med.isNew ? 'create' : 'update', message: parts.join(' + ') });
+    }
+    results.sort((a, b) => a.row - b.row);
+    const summary = {
+      total: results.length,
+      ok: results.filter((r) => r.status !== 'error').length,
+      errors: results.filter((r) => r.status === 'error').length,
+      created: results.filter((r) => r.status === 'create').length,
+      updated: results.filter((r) => r.status === 'update').length,
+    };
+    return { committed: !!commit, summary, results };
+  }
+
+  /* ---------- full backup / restore (admin) ---------- */
+  const BACKUP_TABLES = {
+    users: ['id', 'username', 'pass_hash', 'salt', 'role', 'active', 'created_at'],
+    suppliers: ['id', 'name', 'phone', 'company', 'notes', 'created_at'],
+    customers: ['id', 'name', 'phone', 'notes', 'created_at'],
+    medicines: ['id', 'name', 'generic', 'category', 'barcode', 'price', 'min_stock', 'active'],
+    batches: ['id', 'medicine_id', 'batch_no', 'expiry', 'qty', 'cost', 'supplier', 'supplier_id', 'purchase_id', 'received_at'],
+    sales: ['id', 'created_at', 'total', 'customer', 'customer_id', 'user_id'],
+    sale_items: ['id', 'sale_id', 'medicine_id', 'batch_id', 'qty', 'price'],
+    purchases: ['id', 'supplier_id', 'user_id', 'created_at', 'total'],
+    purchase_items: ['id', 'purchase_id', 'medicine_id', 'batch_id', 'qty', 'cost'],
+    returns: ['id', 'sale_id', 'user_id', 'created_at', 'total', 'reason'],
+    return_items: ['id', 'return_id', 'sale_item_id', 'medicine_id', 'batch_id', 'qty', 'price'],
+  };
+  function backupData() {
+    const out = { app: 'pharmacare', format: 1, exported_at: new Date().toISOString(), tables: {} };
+    for (const [t, cols] of Object.entries(BACKUP_TABLES)) out.tables[t] = q('SELECT ' + cols.join(',') + ' FROM ' + t + ' ORDER BY id');
+    return out;
+  }
+  function restoreData(b) {
+    if (!b || b.app !== 'pharmacare' || !b.tables || !Array.isArray(b.tables.medicines) || !Array.isArray(b.tables.users)) {
+      throw new HttpError(400, 'ملف النسخة الاحتياطية غير صالح');
+    }
+    tx(() => {
+      // FK-safe orders: children first on delete, parents first on insert (batches<->purchases cross-reference)
+      const DELETE_ORDER = ['return_items', 'returns', 'sale_items', 'purchase_items', 'sales', 'batches', 'purchases', 'medicines', 'customers', 'suppliers', 'users'];
+      const INSERT_ORDER = ['users', 'suppliers', 'customers', 'medicines', 'purchases', 'batches', 'sales', 'sale_items', 'purchase_items', 'returns', 'return_items'];
+      for (const t of DELETE_ORDER) run('DELETE FROM ' + t);
+      for (const t of INSERT_ORDER) {
+        const cols = BACKUP_TABLES[t];
+        const marks = cols.map(() => '?').join(',');
+        for (const r of b.tables[t] || []) run('INSERT INTO ' + t + ' (' + cols.join(',') + ') VALUES (' + marks + ')', ...cols.map((c) => (r[c] === undefined ? null : r[c])));
+      }
+      if (!one("SELECT id FROM users WHERE role = 'admin' AND active = 1 LIMIT 1")) {
+        throw new HttpError(400, 'النسخة لا تحتوي على حساب مدير نشط');
+      }
+    });
+    sessions.clear(); // restored accounts differ; force everyone to log in again
+    return { ok: true };
+  }
+
   /* ---------- routes ---------- */
   // Fourth element 'admin' restricts the route to admins; anything else is open to every logged-in user.
   const routes = [
     ['GET', /^\/api\/me$/, (c) => ({ username: c.user.username, role: c.user.role })],
     ['GET', /^\/api\/dashboard$/, () => dashboard()],
     ['GET', /^\/api\/alerts$/, () => alerts()],
-    ['GET', /^\/api\/medicines$/, (c) => listMedicines(c.url.searchParams.get('q'))],
+    ['GET', /^\/api\/medicines$/, (c) => {
+      const barcode = c.url.searchParams.get('barcode');
+      if (barcode !== null && barcode !== '') {
+        const m = findMedicineByBarcode(barcode);
+        return m ? [m] : [];
+      }
+      const limit = Number(c.url.searchParams.get('limit')) || 0;
+      return listMedicines(c.url.searchParams.get('q'), limit);
+    }],
+    ['POST', /^\/api\/import\/stock$/, (c) => {
+      const b = c.body || {};
+      const rows = rowsFromImportFile(b.filename, b.content);
+      return importStock(rows, !!b.commit);
+    }, 'admin'],
     ['POST', /^\/api\/medicines$/, (c) => {
       const m = validateMedicine(c.body);
       try {
@@ -531,6 +884,8 @@ function createApp({ db, adminUser, adminPassword }) {
     ['GET', /^\/api\/purchases\/(\d+)$/, (c, id) => getPurchase(Number(id))],
     ['POST', /^\/api\/purchases$/, (c) => { const r = createPurchase(c.body, c.user); c.status = 201; return r; }, 'admin'],
     ['GET', /^\/api\/reports\/sales$/, (c) => salesReport(c.url.searchParams.get('from'), c.url.searchParams.get('to')), 'admin'],
+    ['GET', /^\/api\/backup$/, () => backupData(), 'admin'],
+    ['POST', /^\/api\/backup\/restore$/, (c) => restoreData(c.body), 'admin'],
     ['GET', /^\/api\/users$/, () => q('SELECT id, username, role, active, created_at FROM users ORDER BY id'), 'admin'],
     ['POST', /^\/api\/users$/, (c) => {
       const u = validateNewUser(c.body || {});
@@ -560,7 +915,7 @@ function createApp({ db, adminUser, adminPassword }) {
         if (b.password.length < 6) throw new HttpError(400, 'كلمة المرور 6 أحرف على الأقل');
         const salt = newSalt();
         run('UPDATE users SET pass_hash = ?, salt = ? WHERE id = ?', hashPassword(b.password, salt), salt, id);
-        for (const [tok, s] of sessions) if (s.id === Number(id)) sessions.delete(tok);
+        for (const [tok, s] of sessions) if (s.user && s.user.id === Number(id)) sessions.delete(tok);
       }
       return one('SELECT id, username, role, active, created_at FROM users WHERE id = ?', id);
     }, 'admin'],
@@ -570,12 +925,13 @@ function createApp({ db, adminUser, adminPassword }) {
     [/^\/api\/export\/sales\.csv$/, (u) => [`sales-${u.searchParams.get('from')}-${u.searchParams.get('to')}.csv`, exportSales(u.searchParams.get('from'), u.searchParams.get('to'))]],
     [/^\/api\/export\/inventory\.csv$/, () => ['inventory.csv', exportInventory()]],
     [/^\/api\/export\/purchases\.csv$/, () => ['purchases.csv', exportPurchases()]],
+    [/^\/api\/import\/template\.csv$/, () => ['pharmacare-import-template.csv', toCsv(IMPORT_HEADERS, [IMPORT_EXAMPLE])]],
   ];
 
   function readBody(req) {
     return new Promise((resolve, reject) => {
       let data = '';
-      req.on('data', (d) => { data += d; if (data.length > 1e6) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } });
+      req.on('data', (d) => { data += d; if (data.length > 6e6) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } });
       req.on('end', () => {
         if (!data) return resolve(undefined);
         try { resolve(JSON.parse(data)); } catch { reject(new HttpError(400, 'JSON غير صحيح')); }
@@ -586,7 +942,7 @@ function createApp({ db, adminUser, adminPassword }) {
 
   function send(res, status, obj) {
     const body = JSON.stringify(obj);
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(status, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(body);
   }
 
@@ -595,10 +951,10 @@ function createApp({ db, adminUser, adminPassword }) {
     const root = path.join(__dirname, 'public');
     const file = path.join(root, rel);
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('Not found');
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
     fs.createReadStream(file).pipe(res);
   }
 
@@ -608,15 +964,18 @@ function createApp({ db, adminUser, adminPassword }) {
       if (!url.pathname.startsWith('/api/')) return serveStatic(url, res);
 
       if (url.pathname === '/api/login' && req.method === 'POST') {
+        const ip = clientIp(req);
+        if (loginLimited(ip)) throw new HttpError(429, 'محاولات دخول كثيرة. انتظر 10 دقائق وحاول مرة أخرى');
         const b = (await readBody(req)) || {};
         const user = checkLogin(b.username, b.password);
-        if (!user) throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
+        if (!user) { loginFailed(ip); throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة'); }
+        loginFails.delete(ip);
         const token = crypto.randomBytes(24).toString('hex');
-        sessions.set(token, user);
+        sessions.set(token, { user, exp: Date.now() + SESSION_TTL });
         return send(res, 200, { token, username: user.username, role: user.role });
       }
       const auth = (req.headers.authorization || '').replace(/^Bearer /, '');
-      const user = sessions.get(auth);
+      const user = getSession(auth);
       if (!user) throw new HttpError(401, 'سجّل الدخول أولًا');
 
       if (req.method === 'GET') {
@@ -625,6 +984,7 @@ function createApp({ db, adminUser, adminPassword }) {
             if (user.role !== 'admin') throw new HttpError(403, 'هذه الصلاحية للمدير فقط');
             const [filename, csv] = make(url);
             res.writeHead(200, {
+              ...SEC_HEADERS,
               'Content-Type': 'text/csv; charset=utf-8',
               'Content-Disposition': `attachment; filename="${filename}"`,
             });

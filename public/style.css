@@ -229,3 +229,16 @@ input.invalid { border-color:var(--red); }
   #tabs button { flex:0 0 auto; }
   .me { display:none; }
 }
+
+/* ---------- stock import ---------- */
+.imp-summary{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.imp-table-wrap{max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:12px;margin-top:10px}
+.imp-table{width:100%;border-collapse:collapse;font-size:13px}
+.imp-table th,.imp-table td{padding:7px 10px;text-align:right;border-bottom:1px solid var(--line)}
+.imp-table thead th{position:sticky;top:0;background:var(--card)}
+.imp-table tr.err td{background:var(--red-l)}
+.imp-table td:last-child{white-space:normal;min-width:180px}
+@media (max-width:640px){
+  .imp-table-wrap{max-height:240px}
+  dialog .dlg-body{max-height:60vh;overflow:auto}
+}

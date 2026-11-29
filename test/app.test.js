@@ -328,3 +328,137 @@ test('v1 databases migrate: new columns and tables appear on open', async () => 
   assert.ok(bcols.includes('purchase_id'));
   db.close();
 });
+
+/* ---------- stock import (CSV / xlsx) ---------- */
+const zlib = require('node:zlib');
+const b64 = (t) => Buffer.from(t, 'utf8').toString('base64');
+const csvBody = (t, commit) => ({ filename: 'stock.csv', content: b64(t), commit: !!commit });
+
+function makeZip(entries) {
+  const locals = [], centrals = []; let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, 'utf8');
+    const comp = zlib.deflateRawSync(e.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(e.data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    locals.push(local, name, comp);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(8, 10); central.writeUInt32LE(comp.length, 20); central.writeUInt32LE(e.data.length, 24);
+    central.writeUInt16LE(name.length, 28); central.writeUInt32LE(offset, 42);
+    centrals.push(central, name);
+    offset += 30 + name.length + comp.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+test('import template downloads for admin', async () => {
+  const r = await fetch(base + '/api/import/template.csv', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(r.status, 200);
+  const text = await r.text();
+  assert.match(text, /الاسم/);
+});
+
+test('CSV import: preview changes nothing, commit creates medicine + batch', async () => {
+  const before = (await call('/api/medicines')).data.length;
+  const csv = 'الاسم,الاسم العلمي,التصنيف,الباركود,سعر البيع,حد التنبيه,الكمية,رقم التشغيلة,تاريخ الانتهاء,تكلفة الوحدة,المورد\n' +
+    'اختبار استيراد 500,TestImport,مسكنات,9990001112223,25.5,5,100,B-IMP1,' + day(400) + ',10,مورد الاختبار\n' +
+    ',NoName,cat,,10,,,,,,\n' +
+    'اختبار منتهي,Expired,cat,,10,,5,B-OLD,2020-01-01,,';
+  const prev = await call('/api/import/stock', 'POST', csvBody(csv, false));
+  assert.equal(prev.status, 200);
+  assert.equal(prev.data.summary.ok, 1);
+  assert.equal(prev.data.summary.errors, 2);
+  assert.equal((await call('/api/medicines')).data.length, before); // preview wrote nothing
+
+  const done = await call('/api/import/stock', 'POST', csvBody(csv, true));
+  assert.equal(done.status, 200);
+  assert.equal(done.data.committed, true);
+  assert.equal(done.data.summary.created, 1);
+  const meds = (await call('/api/medicines?q=' + encodeURIComponent('اختبار استيراد'))).data;
+  assert.equal(meds.length, 1);
+  assert.equal(meds[0].price, 25.5);
+  assert.equal(meds[0].stock, 100);
+  const sups = (await call('/api/suppliers')).data;
+  assert.ok(sups.some((s) => s.name === 'مورد الاختبار'));
+});
+
+test('CSV import: same barcode updates instead of duplicating', async () => {
+  const csv = 'الاسم,الباركود,سعر البيع,الكمية,تاريخ الانتهاء\nاختبار استيراد 500,9990001112223,30,50,' + day(500);
+  const r = await call('/api/import/stock', 'POST', csvBody(csv, true));
+  assert.equal(r.data.summary.updated, 1);
+  assert.equal(r.data.summary.created, 0);
+  const meds = (await call('/api/medicines?barcode=9990001112223')).data;
+  assert.equal(meds.length, 1);
+  assert.equal(meds[0].price, 30);
+  assert.equal(meds[0].stock, 150);
+});
+
+test('xlsx import parses rows incl. serial expiry dates', async () => {
+  const sheet = `<?xml version="1.0"?><worksheet><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>الاسم</t></is></c><c r="B1" t="inlineStr"><is><t>سعر البيع</t></is></c><c r="C1" t="inlineStr"><is><t>الكمية</t></is></c><c r="D1" t="inlineStr"><is><t>تاريخ الانتهاء</t></is></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>دواء اكسل</t></is></c><c r="B2"><v>42.5</v></c><c r="C2"><v>60</v></c><c r="D2"><v>48000</v></c></row>
+</sheetData></worksheet>`;
+  const zip = makeZip([{ name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheet, 'utf8') }]);
+  const r = await call('/api/import/stock', 'POST', { filename: 'stock.xlsx', content: zip.toString('base64'), commit: true });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.summary.created, 1, JSON.stringify(r.data.results));
+  const meds = (await call('/api/medicines?q=' + encodeURIComponent('دواء اكسل'))).data;
+  assert.equal(meds.length, 1);
+  assert.equal(meds[0].price, 42.5);
+  assert.equal(meds[0].stock, 60);
+});
+
+test('barcode lookup is exact and limit caps results', async () => {
+  assert.equal((await call('/api/medicines?barcode=9990001112223')).data.length, 1);
+  assert.equal((await call('/api/medicines?barcode=0000000000000')).data.length, 0);
+  assert.equal((await call('/api/medicines?limit=1')).data.length, 1);
+});
+
+test('import is admin-only', async () => {
+  const r = await call('/api/import/stock', 'POST', csvBody('الاسم,سعر البيع\nx,1', false), true, sellerToken);
+  assert.equal(r.status, 403);
+});
+
+
+test('backup/restore round-trips all data and clears sessions', async () => {
+  const bk = await call('/api/backup');
+  assert.equal(bk.status, 200);
+  assert.equal(bk.data.app, 'pharmacare');
+  const medCount = bk.data.tables.medicines.filter((m) => m.active === 1).length;
+  assert.ok(medCount > 0);
+  // destructive change, then restore
+  const meds = bk.data.tables.medicines;
+  await call('/api/medicines/' + meds[0].id, 'DELETE');
+  const rr = await call('/api/backup/restore', 'POST', bk.data);
+  assert.equal(rr.status, 200);
+  // every session was invalidated
+  assert.equal((await call('/api/me', 'GET', null, true, token)).status, 401);
+  const relogin = await call('/api/login', 'POST', { username: 'admin', password: 'pw-test' });
+  assert.equal(relogin.status, 200);
+  token = relogin.data.token;
+  const srel = await call('/api/login', 'POST', { username: 'seller1', password: 'new-pass-1' });
+  assert.equal(srel.status, 200);
+  sellerToken = srel.data.token;
+  assert.equal((await call('/api/medicines')).data.length, medCount);
+});
+
+test('backup requires admin', async () => {
+  assert.equal((await call('/api/backup', 'GET', null, true, sellerToken)).status, 403);
+  assert.equal((await call('/api/backup/restore', 'POST', {}, true, sellerToken)).status, 403);
+});
+
+test('login is rate-limited after repeated failures', async () => {
+  let last;
+  for (let i = 0; i < 15; i++) {
+    last = await call('/api/login', 'POST', { username: 'admin', password: 'wrong-' + i });
+    if (last.status === 429) break;
+  }
+  assert.equal(last.status, 429);
+});

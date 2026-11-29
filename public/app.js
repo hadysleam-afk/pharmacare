@@ -198,12 +198,10 @@ async function dashboard() {
 let cart = JSON.parse(sessionStorage.getItem('cart') || '[]');
 const saveCart = () => sessionStorage.setItem('cart', JSON.stringify(cart));
 async function pos() {
-  const meds = await api('/medicines');
   const custs = await api('/customers');
-  cart = cart.filter((c) => meds.some((m) => m.id === c.id)).map((c) => { const m = meds.find((x) => x.id === c.id); return { ...c, price: m.price, stock: m.stock, qty: Math.min(c.qty, m.stock) || 1 }; });
   const el = $('#pos');
   el.innerHTML = `<div class="pos">
-    <div><div class="toolbar"><div class="search">${icon('search')}<input id="posSearch" placeholder="ابحث بالاسم أو الاسم العلمي أو الباركود  (Enter للإضافة)" autocomplete="off"></div><span class="muted small">اضغط <span class="kbd">/</span></span></div>
+    <div><div class="toolbar"><div class="search">${icon('search')}<input id="posSearch" placeholder="امسح الباركود أو ابحث بالاسم (Enter للإضافة)" autocomplete="off" inputmode="search"></div><span class="muted small">اضغط <span class="kbd">/</span></span></div>
       <div class="products" id="posList"></div></div>
     <div class="card cart"><h2>${icon('receipt')} الفاتورة <span class="cart-count" id="cartCount">0</span></h2><div id="cart"></div>
       <label class="field">العميل (اختياري)<input id="customer" list="custList" placeholder="اسم موجود أو جديد" autocomplete="off"></label>
@@ -211,20 +209,64 @@ async function pos() {
       <div class="cart-total"><span>الإجمالي</span><span id="cartTotal"></span></div>
       <button class="btn primary block" id="checkout">${icon('check')} إتمام البيع</button>
       <button class="btn block" id="clearCart" style="margin-top:8px">تفريغ الفاتورة</button></div></div>`;
-  const filtered = () => { const s = $('#posSearch').value.trim().toLowerCase(); return meds.filter((m) => !s || (m.name + ' ' + m.generic + ' ' + (m.barcode || '')).toLowerCase().includes(s)); };
-  const draw = () => {
-    const list = filtered();
+  // Barcode cache: a scanner's Enter hits memory first, network second. Rebuilt per visit.
+  const cache = new Map();
+  const remember = (list) => list.forEach((m) => { if (m.barcode) cache.set(String(m.barcode), m); });
+  let lastResults = [];
+  const hint = () => { $('#posList').innerHTML = `<div style="grid-column:1/-1">${empty('search', 'امسح الباركود أو اكتب اسم الدواء', 'البحث يغطي الاسم والاسم العلمي والباركود')}</div>`; };
+  const draw = (list) => {
+    if (!$('#posSearch').value.trim() && !list.length) return hint();
     $('#posList').innerHTML = list.map((m) => `<button class="product" data-add="${m.id}" ${m.stock <= 0 ? 'disabled' : ''}>
       <span class="nm">${esc(m.name)}</span><span class="gn">${esc(m.generic)}</span>
       <span class="pr"><b>${money(m.price)} ج.م</b><span class="tag ${m.stock <= 0 ? 'low' : m.stock <= m.min_stock ? 'near' : 'ok'}">${m.stock <= 0 ? 'نفد' : 'متاح ' + m.stock}</span></span></button>`).join('')
       || `<div style="grid-column:1/-1">${empty('search', 'لا توجد نتائج', 'جرّب اسمًا أو باركودًا آخر')}</div>`;
+    hydrateIcons($('#posList'));
   };
-  const add = (id) => {
-    const m = meds.find((x) => x.id === id); if (!m || m.stock <= 0) return;
-    const line = cart.find((c) => c.id === id);
+  // Server-side search with debounce + stale-response guard: instant even with thousands of items.
+  let seq = 0, timer;
+  const doSearch = async () => {
+    const my = ++seq;
+    const q = $('#posSearch').value.trim();
+    const list = await api('/medicines?' + (q ? 'q=' + encodeURIComponent(q) + '&' : '') + 'limit=24');
+    if (my !== seq) return;
+    lastResults = list; remember(list); draw(list);
+  };
+  $('#posSearch').oninput = () => { clearTimeout(timer); timer = setTimeout(() => doSearch().catch((e) => toast(e.message, true)), 180); };
+  const add = (m) => {
+    if (!m || m.stock <= 0) return toast(m ? `نفد ${m.name} من المخزون` : 'الدواء غير موجود', true);
+    const line = cart.find((c) => c.id === m.id);
     if (line) { if (line.qty >= m.stock) return toast(`المتاح من ${m.name} هو ${m.stock} فقط`, true); line.qty++; }
-    else cart.push({ id, name: m.name, price: m.price, stock: m.stock, qty: 1 });
+    else cart.push({ id: m.id, name: m.name, price: m.price, stock: m.stock, qty: 1 });
     drawCart();
+  };
+  const unknownCode = (v) => {
+    if (!isAdmin()) return toast(`الباركود ${v} غير مسجل`, true);
+    const d = $('#dlg');
+    d.innerHTML = `<div class="dlg-head"><h2>${icon('warn')} باركود غير مسجل</h2><button type="button" class="x" id="cancelX">${icon('x')}</button></div>
+      <div class="dlg-body"><p>الباركود <b dir="ltr">${esc(v)}</b> غير مسجل لأي دواء.</p><p class="muted">يمكنك تسجيله الآن كدواء جديد وسيُملأ الباركود تلقائيًا.</p></div>
+      <div class="dlg-foot"><button class="btn primary" id="mkMed">${icon('plus')} إضافة دواء بهذا الباركود</button><button type="button" class="btn" id="cancel">إلغاء</button></div>`;
+    hydrateIcons(d);
+    $('#cancel').onclick = $('#cancelX').onclick = () => { d.close(); $('#posSearch').focus(); };
+    $('#mkMed').onclick = () => { d.close(); medForm({ barcode: v }, doSearch); };
+    d.showModal();
+  };
+  // Enter = scanner suffix or keyboard: exact barcode first (indexed, instant), else a single search hit.
+  $('#posSearch').onkeydown = async (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const input = e.target, v = input.value.trim();
+    if (!v) return;
+    try {
+      let hit = cache.get(v);
+      if (!hit) {
+        const exact = await api('/medicines?barcode=' + encodeURIComponent(v));
+        if (exact.length) { hit = exact[0]; remember(exact); }
+      }
+      if (!hit && lastResults.length === 1 && input.value.trim() === v) hit = lastResults[0];
+      if (hit) { input.value = ''; add(hit); doSearch().catch(() => {}); }
+      else { input.select(); unknownCode(v); }
+    } catch (err) { toast(err.message, true); }
+    input.focus();
   };
   const drawCart = () => {
     saveCart();
@@ -232,19 +274,12 @@ async function pos() {
     $('#cart').innerHTML = cart.length ? cart.map((c, i) => `<div class="cart-line"><div><div class="nm">${esc(c.name)}</div><div class="lp">${money(c.price)} × ${c.qty} = ${money(c.price * c.qty)} ج.م</div></div>
       <div class="qty"><button data-dec="${i}" aria-label="أنقص">−</button><span>${c.qty}</span><button data-inc="${i}" aria-label="زوّد">+</button></div>
       <button class="x" data-del="${i}" aria-label="حذف">${icon('x')}</button></div>`).join('')
-      : empty('cart', 'الفاتورة فاضية', 'اضغط على أي دواء لإضافته');
+      : empty('cart', 'الفاتورة فاضية', 'امسح باركود أو اضغط على أي دواء لإضافته');
     $('#cartTotal').innerHTML = egp(cart.reduce((s, c) => s + c.price * c.qty, 0));
     $('#checkout').disabled = !cart.length; $('#clearCart').classList.toggle('hidden', !cart.length);
+    hydrateIcons($('#cart'));
   };
-  draw(); drawCart();
-  $('#posSearch').oninput = draw;
-  $('#posSearch').onkeydown = (e) => {
-    if (e.key !== 'Enter') return;
-    const v = e.target.value.trim(), list = filtered();
-    const hit = meds.find((m) => m.barcode && m.barcode === v) || (list.length === 1 ? list[0] : null);
-    if (hit) { add(hit.id); e.target.value = ''; draw(); } else toast(list.length ? 'اختر الدواء من القائمة' : 'لا يوجد دواء بهذا الاسم', true);
-  };
-  $('#posList').onclick = (e) => { const b = e.target.closest('[data-add]'); if (b) add(Number(b.dataset.add)); };
+  $('#posList').onclick = (e) => { const b = e.target.closest('[data-add]'); if (!b) return; const m = lastResults.find((x) => x.id === Number(b.dataset.add)); if (m) add(m); };
   $('#cart').onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
     if (d.inc !== undefined) { const c = cart[+d.inc]; if (c.qty < c.stock) c.qty++; else toast(`المتاح ${c.stock} فقط`, true); }
@@ -260,6 +295,10 @@ async function pos() {
       cart = []; saveCart(); refreshBadge(); receipt(s); pos();
     } catch (err) { toast(err.message, true); e.target.disabled = false; }
   };
+  drawCart();
+  hint();
+  doSearch().catch((e) => toast(e.message, true));
+  setTimeout(() => $('#posSearch').focus(), 50);
 }
 function receipt(s) {
   const d = $('#dlg');
@@ -329,8 +368,9 @@ async function inventory() {
   const el = $('#inventory');
   el.innerHTML = `<div class="toolbar"><div class="search">${icon('search')}<input id="invSearch" placeholder="ابحث في المخزون" autocomplete="off"></div>
     <div class="chips" id="chips"></div>
-    <button class="btn" id="exportInv">${icon('down')} Excel</button>
-    <button class="btn primary" id="newMed">${icon('plus')} دواء جديد</button></div>
+    ${isAdmin() ? `<button class="btn" id="importInv">${icon('down')} استيراد Excel/CSV</button>` : ''}
+    <button class="btn" id="exportInv">${icon('down')} تصدير Excel</button>
+    ${isAdmin() ? `<button class="btn primary" id="newMed">${icon('plus')} دواء جديد</button>` : ''}</div>
     <div class="table-wrap"><table><thead><tr><th>الصنف</th><th>التصنيف</th><th>السعر</th><th>المخزون</th><th>أقرب انتهاء</th><th></th></tr></thead><tbody id="invList"></tbody></table></div>`;
   let meds = [];
   const flags = (m) => ({ low: m.stock <= m.min_stock, expired: m.expired_qty > 0, near: m.next_expiry && daysLeft(m.next_expiry) <= 60 });
@@ -354,7 +394,8 @@ async function inventory() {
   await load();
   let timer; $('#invSearch').oninput = () => { clearTimeout(timer); timer = setTimeout(() => load().catch((e) => toast(e.message, true)), 220); };
   $('#chips').onclick = (e) => { const b = e.target.closest('[data-f]'); if (b) { invFilter = b.dataset.f; draw(); } };
-  $('#newMed').onclick = () => medForm(null, load);
+  const nb = $('#newMed'); if (nb) nb.onclick = () => medForm(null, load);
+  const ib = $('#importInv'); if (ib) ib.onclick = () => importDialog(load);
   $('#exportInv').onclick = () => download('/export/inventory.csv', 'inventory.csv').then(() => toast('تم تنزيل ملف المخزون')).catch((e) => toast(e.message, true));
   $('#invList').onclick = async (e) => {
     const b = e.target.closest('button'); if (!b) return; const t = b.dataset; const find = (id) => meds.find((m) => m.id === Number(id));
@@ -362,6 +403,70 @@ async function inventory() {
     if (t.recv) batchForm(find(t.recv), load);
     if (t.rm) confirmBox(`حذف "${find(t.rm).name}"؟`, 'سيختفي الصنف من القوائم. سجل الفواتير القديمة يفضل كما هو.', async () => { await api('/medicines/' + t.rm, 'DELETE'); await load(); refreshBadge(); toast('تم حذف الصنف'); });
   };
+}
+
+function importDialog(reload) {
+  const d = $('#dlg');
+  let filePayload = null;
+  const renderPick = () => {
+    d.innerHTML = `<div class="dlg-head"><h2>${icon('down')} استيراد المخزون من Excel / CSV</h2><button type="button" class="x" id="cancelX">${icon('x')}</button></div>
+      <div class="dlg-body">
+        <p class="muted">ارفع ملف Excel (xlsx) أو CSV بالأدوية والأرصدة الحالية. المطلوب عمود <b>الاسم</b> و<b>سعر البيع</b> فقط — والباركود والكمية وتاريخ الانتهاء والتكلفة والمورد اختيارية. الصف اللي فيه كمية وتاريخ انتهاء يتسجّل كتشغيلة في المخزون.</p>
+        <p><button class="btn sm" id="dlTemplate">${icon('down')} تنزيل القالب الجاهز (يفتح في Excel)</button></p>
+        <label class="field">ملف المخزون<input type="file" id="impFile" accept=".csv,.xlsx,.txt"></label>
+        <div id="impPreview"></div>
+      </div>
+      <div class="dlg-foot"><button class="btn primary hidden" id="impCommit">${icon('check')} تأكيد الاستيراد</button><button type="button" class="btn" id="cancel">إلغاء</button></div>`;
+    hydrateIcons(d);
+    $('#cancel').onclick = $('#cancelX').onclick = () => d.close();
+    $('#dlTemplate').onclick = () => download('/import/template.csv', 'pharmacare-import-template.csv').catch((e) => toast(e.message, true));
+    $('#impFile').onchange = async (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      $('#impPreview').innerHTML = '<div class="skeleton"></div>';
+      try {
+        const buf = await f.arrayBuffer();
+        const bytes = new Uint8Array(buf); let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        filePayload = { filename: f.name, content: btoa(bin) };
+        const r = await api('/import/stock', 'POST', { ...filePayload, commit: false });
+        renderPreview(r);
+      } catch (err) { $('#impPreview').innerHTML = ''; filePayload = null; toast(err.message, true); }
+    };
+    $('#impCommit').onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        const r = await api('/import/stock', 'POST', { ...filePayload, commit: true });
+        renderDone(r);
+        await reload(); refreshBadge();
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    };
+  };
+  const statusTag = (st) => st === 'error' ? '<span class="tag low">خطأ</span>' : st === 'create' ? '<span class="tag ok">جديد</span>' : '<span class="tag near">تحديث</span>';
+  const previewTable = (r) => `<div class="imp-summary">
+      <span class="tag ok">صالح: ${r.summary.ok}</span><span class="tag low">أخطاء: ${r.summary.errors}</span>
+      <span class="tag">${r.summary.created} دواء جديد · ${r.summary.updated} تحديث</span></div>
+    <div class="imp-table-wrap"><table class="imp-table"><thead><tr><th>الصف</th><th>الدواء</th><th>الحالة</th><th>التفاصيل</th></tr></thead><tbody>
+      ${r.results.slice(0, 300).map((x) => `<tr class="${x.status === 'error' ? 'err' : ''}"><td>${x.row}</td><td>${esc(x.name)}</td><td>${statusTag(x.status)}</td><td>${esc(x.message)}</td></tr>`).join('')}
+    </tbody></table></div>${r.results.length > 300 ? `<p class="muted small">يُعرض أول 300 صف من ${r.results.length}.</p>` : ''}`;
+  const renderPreview = (r) => {
+    $('#impPreview').innerHTML = `<h3>معاينة قبل الاستيراد</h3>${previewTable(r)}`;
+    const ok = r.summary.ok > 0;
+    const btn = $('#impCommit');
+    btn.classList.toggle('hidden', !ok);
+    if (ok) btn.textContent = `تأكيد استيراد ${r.summary.ok} صف`;
+    if (r.summary.errors) toast(`${r.summary.errors} صف فيه أخطاء ولن يُستورد`, true);
+  };
+  const renderDone = (r) => {
+    d.innerHTML = `<div class="dlg-head"><h2>تم الاستيراد</h2><button type="button" class="x" id="cancelX">${icon('x')}</button></div>
+      <div class="dlg-body"><div class="success-ring">${icon('check')}</div>
+      <p style="text-align:center">تم استيراد <b>${r.summary.ok}</b> صف بنجاح${r.summary.errors ? ` وتخطي <b>${r.summary.errors}</b> صف فيها أخطاء` : ''}.</p>
+      ${r.summary.errors ? previewTable(r) : ''}</div>
+      <div class="dlg-foot"><button class="btn primary" id="cancel">تم</button></div>`;
+    hydrateIcons(d);
+    $('#cancel').onclick = $('#cancelX').onclick = () => d.close();
+  };
+  renderPick();
+  d.showModal();
 }
 
 function dialog(title, html, onSubmit, okText = 'حفظ') {

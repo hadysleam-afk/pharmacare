@@ -13,8 +13,7 @@ rename "%~dp0node-v22.14.0-win-x64" node
 del "%~dp0node.zip"
 set "NODE=%~dp0node\node.exe"
 :have
-echo جاري تجهيز قاعدة البيانات...
-"%NODE%" seed.js
+rem (no demo data: starts empty)
 start "" http://localhost:3000
 echo.
 echo PharmaCare يعمل الآن. لا تغلق هذه النافذة أثناء العمل.

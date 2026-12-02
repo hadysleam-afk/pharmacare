@@ -8,6 +8,7 @@ function openDb(file) {
   const db = new DatabaseSync(file);
   db.exec(`
     PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS medicines (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,

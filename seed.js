@@ -101,5 +101,6 @@ if (lastLine) {
   if (lastLine.expiry >= d(0)) db.prepare('UPDATE batches SET qty = qty + 1 WHERE id = ?').run(lastLine.batch_id);
 }
 db.exec('COMMIT');
+db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('demo','1')").run();
 console.log(`Seeded ${meds.length} demo medicines, a week of demo sales, 2 suppliers, ${custNames.length} customers, 2 purchase invoices and 1 return.`);
 console.log('Demo logins: admin / (ADMIN_PASSWORD or demo1234), cashier / demo1234 (seller role).');

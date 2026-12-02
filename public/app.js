@@ -533,4 +533,5 @@ async function alerts() {
 }
 
 hydrateIcons();
+fetch('/api/meta').then((r) => r.json()).then((m) => { if (m.demo) { $('#demoHint').classList.remove('hidden'); $('#demoBanner').classList.remove('hidden'); } }).catch(() => {});
 if (token) start(); else $('#login').classList.remove('hidden');

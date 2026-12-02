@@ -975,7 +975,8 @@ function createApp({ db, adminUser, adminPassword }) {
 
       if (url.pathname === '/api/meta' && req.method === 'GET') {
         const row = one("SELECT value FROM settings WHERE key = 'demo'");
-        return send(res, 200, { demo: process.env.DEMO_MODE === '1' || !!(row && row.value === '1') });
+        const demoUser = one("SELECT id FROM users WHERE username = 'cashier'"); // seeded demo DBs created before the settings flag
+        return send(res, 200, { demo: process.env.DEMO_MODE === '1' || !!(row && row.value === '1') || !!demoUser });
       }
       if (url.pathname === '/api/login' && req.method === 'POST') {
         const ip = clientIp(req);

@@ -11,7 +11,13 @@ if (db.prepare('SELECT COUNT(*) AS n FROM medicines').get().n > 0) {
   console.log('Database already has data, seed skipped.');
   process.exit(0);
 }
-const d = (days) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+// Demo data is written in Cairo local time, like the app itself.
+const CAIRO_DATE = new Intl.DateTimeFormat('en-GB', { timeZone: process.env.APP_TZ || 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' });
+const d = (days) => {
+  const p = {};
+  for (const { type, value } of CAIRO_DATE.formatToParts(new Date(Date.now() + days * 86400000))) p[type] = value;
+  return `${p.year}-${p.month}-${p.day}`;
+};
 const hash = (pw, salt) => crypto.pbkdf2Sync(String(pw), salt, 100000, 32, 'sha256').toString('hex');
 const meds = [
   ['Paracetamol 500mg', 'Paracetamol', 'مسكن وخافض حرارة', 12, 30, [[400, 8], [150, 300]]],
@@ -50,15 +56,22 @@ meds.forEach(([name, generic, category, price, min, batches], i) => {
   batches.forEach(([qty, days], j) => {
     if (qty > 0) {
       const sup = ((i + j) % 2 ? sup1 : sup2).lastInsertRowid;
-      db.prepare('INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost, supplier, supplier_id) VALUES (?,?,?,?,?,?,?)')
+      db.prepare('INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost, supplier, supplier_id, received_at) VALUES (?,?,?,?,?,?,?,?)')
         .run(r.lastInsertRowid, `DEMO-${i + 1}-${j + 1}`, d(days), qty, Math.round(price * 0.7 * 100) / 100,
-          db.prepare('SELECT name FROM suppliers WHERE id = ?').get(sup).name, sup);
+          db.prepare('SELECT name FROM suppliers WHERE id = ?').get(sup).name, sup, `${d(-20)} 10:00:00`);
     }
   });
 });
 // Demo sales history for the last 7 days (fake, deterministic) so the dashboard has something to show.
 let seedN = 7;
 const rnd = (n) => { seedN = (seedN * 9301 + 49297) % 233280; return Math.floor((seedN / 233280) * n); };
+// One demo shift per day: the six older ones are closed, today's stays open so the demo can sell at once.
+const PAY = ['cash', 'cash', 'card', 'instapay'];
+const shiftIds = [];
+for (let back = 6; back >= 0; back--) {
+  shiftIds[back] = db.prepare('INSERT INTO shifts (user_id, opened_at, closed_at, opening_float) VALUES (?,?,?,?)')
+    .run(admin.lastInsertRowid, `${d(-back)} 09:00:00`, back === 0 ? null : `${d(-back)} 23:00:00`, 500).lastInsertRowid;
+}
 for (let back = 6; back >= 0; back--) {
   const count = 3 + rnd(4);
   for (let k = 0; k < count; k++) {
@@ -69,15 +82,38 @@ for (let back = 6; back >= 0; back--) {
       if (b && !lines.some((l) => l.medicine_id === b.medicine_id)) lines.push({ ...b, take: 1 + rnd(4) });
     }
     if (!lines.length) continue;
-    const total = lines.reduce((s, l) => s + l.take * l.price, 0);
+    const subtotal = lines.reduce((s, l) => s + l.take * l.price, 0);
+    const discount = rnd(6) === 0 ? Math.min(subtotal, [5, 10, 15][rnd(3)]) : 0;
+    const total = Math.round((subtotal - discount) * 100) / 100;
+    const payment = PAY[rnd(PAY.length)];
     const ci = rnd(3) === 0 ? null : custIds[rnd(custIds.length)];
     const cname = ci ? db.prepare('SELECT name FROM customers WHERE id = ?').get(ci).name : '';
-    const sale = db.prepare('INSERT INTO sales (created_at, total, customer, customer_id, user_id) VALUES (?,?,?,?,?)').run(stamp, total, cname, ci, admin.lastInsertRowid);
+    // Every few invoices to a known customer is left partly unpaid, so the demo has a real ledger.
+    const onAccount = ci && rnd(8) === 0;
+    const paid = onAccount ? Math.round(total * 0.4 * 100) / 100 : total;
+    const sale = db.prepare('INSERT INTO sales (created_at, total, discount, payment_method, paid, change_due, shift_id, customer, customer_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(stamp, total, discount, payment, paid, 0, shiftIds[back], cname, ci, admin.lastInsertRowid);
     for (const l of lines) {
       db.prepare('UPDATE batches SET qty = qty - ? WHERE id = ?').run(l.take, l.id);
       db.prepare('INSERT INTO sale_items (sale_id, medicine_id, batch_id, qty, price) VALUES (?,?,?,?,?)').run(sale.lastInsertRowid, l.medicine_id, l.id, l.take, l.price);
     }
   }
+}
+// A month-end style payment against the oldest customer account.
+const debtor = db.prepare(`SELECT customer_id, ROUND(SUM(total - COALESCE(paid, total)), 2) AS due FROM sales
+  WHERE customer_id IS NOT NULL AND total > COALESCE(paid, total) GROUP BY customer_id ORDER BY due DESC LIMIT 1`).get();
+if (debtor && debtor.due > 0) {
+  db.prepare('INSERT INTO customer_payments (customer_id, user_id, shift_id, amount, method, note, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(debtor.customer_id, admin.lastInsertRowid, shiftIds[1], Math.round(debtor.due * 0.5 * 100) / 100, 'cash', 'دفعة من الحساب', `${d(-1)} 18:30:00`);
+}
+// Close the six older demo shifts: expected cash from the drawer formula, counted with a small gap.
+for (let back = 6; back >= 1; back--) {
+  const id = shiftIds[back];
+  const cash = db.prepare("SELECT COALESCE(SUM(total),0) AS v FROM sales WHERE shift_id = ? AND payment_method = 'cash'").get(id).v;
+  const expected = Math.round((500 + cash) * 100) / 100;
+  const counted = Math.round((expected + (rnd(3) - 1) * 5) * 100) / 100;
+  db.prepare('UPDATE shifts SET expected_cash = ?, counted_cash = ?, difference = ? WHERE id = ?')
+    .run(expected, counted, Math.round((counted - expected) * 100) / 100, id);
 }
 // Two demo purchase invoices, each adding fresh batches to stock.
 const purMeds = [[1, 60, 240, 8.4], [9, 40, 400, 21], [10, 30, 365, 31.5]];
@@ -95,7 +131,7 @@ const purMeds = [[1, 60, 240, 8.4], [9, 40, 400, 21], [10, 30, 365, 31.5]];
 // One demo return against the latest sale (restocks the batch).
 const lastLine = db.prepare('SELECT si.*, b.expiry FROM sale_items si JOIN batches b ON b.id = si.batch_id ORDER BY si.id DESC LIMIT 1').get();
 if (lastLine) {
-  const ret = db.prepare("INSERT INTO returns (sale_id, user_id, total, reason) VALUES (?,?,?,'مرتجع تجريبي')").run(lastLine.sale_id, admin.lastInsertRowid, lastLine.price);
+  const ret = db.prepare("INSERT INTO returns (sale_id, user_id, total, reason, created_at) VALUES (?,?,?,'مرتجع تجريبي',?)").run(lastLine.sale_id, admin.lastInsertRowid, lastLine.price, `${d(0)} 13:00:00`);
   db.prepare('INSERT INTO return_items (return_id, sale_item_id, medicine_id, batch_id, qty, price) VALUES (?,?,?,?,1,?)')
     .run(ret.lastInsertRowid, lastLine.id, lastLine.medicine_id, lastLine.batch_id, lastLine.price);
   if (lastLine.expiry >= d(0)) db.prepare('UPDATE batches SET qty = qty + 1 WHERE id = ?').run(lastLine.batch_id);

@@ -17,7 +17,8 @@ A complete small-pharmacy management system. Node.js + SQLite, **zero npm depend
 - **Users & roles (مستخدمون وصلاحيات):** admin and seller accounts with hashed passwords (PBKDF2). The seller sells, registers returns and views alerts and customers; only the admin manages stock, purchases, suppliers, reports, exports and users. Every sale, return and purchase records who did it. You cannot lock out the last admin.
 - **Reports (التقارير):** sales report for any date range: net sales, invoices, returns, estimated profit (sales − returns − cost of goods sold), daily chart, top sellers and sales by category, with presets (today / 7 days / 30 days / this month).
 - **Excel export (تصدير):** sales (any range), inventory and purchases as CSV files that open correctly in Excel (UTF-8 BOM, Arabic headers).
-- **Alerts:** expired batches, batches expiring in 60 days, low stock per medicine (custom threshold).
+- **Alerts:** expired batches, batches expiring in 60 days, low stock per medicine (custom threshold). Every batch row shows both the quantity in that batch and the medicine's total valid stock on the shelf, plus the value of what is about to be lost.
+- **Write-offs (سحب / إتلاف):** the admin withdraws all or part of a batch with a reason (expired, damaged, returned to supplier, other). The quantity leaves stock, the alert and the sidebar badge clear, the expired-loss figure on the dashboard drops, and the operation is logged with quantity, value, reason and who did it. A wrong entry can be undone from the log. Sellers cannot write off.
 - **Dashboard:** hero with today's sales, 7-day sales chart, stock-health donut, attention banner for expired/low stock, top sellers.
 - **Faster flows:** barcode + Enter adds to the invoice, +/- quantity, receipt after each sale (printable), inventory filters (low / expiring / expired), `/` focuses search, form validation and toasts.
 - **Responsive:** sidebar on desktop, scrollable bottom navigation on phones.
@@ -46,7 +47,7 @@ Databases created by v1 open cleanly in v2: the new columns and tables are added
 npm test
 ```
 
-16 tests cover auth, validation, CRUD, batch rules, FEFO, overselling, atomic rollback, expired stock, users and role enforcement, last-admin protection, customers, suppliers and purchase invoices (stock effect, totals, validation), returns (restock, over-return block, expired-batch write-off), sales reports and CSV exports. The UI was also exercised end to end in headless Chrome (sale, return and purchase flows included).
+16 tests cover auth, validation, CRUD, batch rules, FEFO, overselling, atomic rollback, expired stock, users and role enforcement, last-admin protection, customers, suppliers and purchase invoices (stock effect, totals, validation), returns (restock, over-return block, expired-batch write-off), batch write-offs (partial, full, validation, admin-only, log, undo), sales reports and CSV exports. The UI was also exercised end to end in headless Chrome (sale, return and purchase flows included).
 
 ## Honest limits / حدود النسخة الحالية
 
@@ -78,3 +79,13 @@ License: MIT
 
 ### تشغيل آمن
 عيّن `ADMIN_PASSWORD` قبل الاستخدام الحقيقي، وغيّر كلمة مرور الكاشير الافتراضية من صفحة المستخدمين.
+
+### التوقيت واليوم المحاسبي
+كل الأوقات المخزّنة والمطبوعة بتوقيت القاهرة، واليوم المحاسبي بيتصفّر الساعة ٢:٠٠ صباحًا (فاتورة ١٢:٣٠ بالليل بتتحسب على اليوم اللي قبله).
+
+قواعد البيانات القديمة (قبل الإصدار اللي بيحفظ توقيت القاهرة) كانت بتخزّن التوقيت العالمي UTC، فأول مرة السيرفر يفتح قاعدة بيانات فيها بيانات قديمة بيعمل مرة واحدة:
+1. نسخة احتياطية جانب القاعدة باسم `pharmacare.db.pre-cairo-<التاريخ>.bak`
+2. يحوّل كل التوقيتات من UTC لتوقيت القاهرة بقواعد التوقيت الصيفي الحقيقية (ساعتين شتاءً، ثلاث ساعات صيفًا)
+3. يعلّم القاعدة بـ `tz_mode = cairo` في جدول `settings` فمايتكررش التحويل تاني
+
+لو حبيت ترجّع البيانات زي ما كانت: وقّف السيرفر، رجّع ملف النسخة الاحتياطية مكان القاعدة، وشغّله تاني.

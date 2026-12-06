@@ -7,14 +7,16 @@ async function customers() {
   const el = $('#customers');
   el.innerHTML = `<div class="toolbar"><div class="search">${icon('search')}<input id="custSearch" placeholder="ابحث بالاسم أو التليفون" autocomplete="off"></div>
     <button class="btn primary" id="newCust" style="margin-inline-start:auto">${icon('plus')} عميل جديد</button></div>
-    <div class="table-wrap"><table><thead><tr><th>العميل</th><th>التليفون</th><th>الفواتير</th><th>إجمالي المشتريات</th><th>آخر زيارة</th><th></th></tr></thead><tbody id="custTable"></tbody></table></div>`;
+    <div class="table-wrap"><table><thead><tr><th>العميل</th><th>التليفون</th><th>الفواتير</th><th>إجمالي المشتريات</th><th>الحساب</th><th>آخر زيارة</th><th></th></tr></thead><tbody id="custTable"></tbody></table></div>`;
   let rows = [];
   const draw = () => {
     $('#custTable').innerHTML = rows.map((c) => `<tr><td><b>${esc(c.name)}</b>${c.notes ? `<div class="sub">${esc(c.notes)}</div>` : ''}</td>
       <td class="num-cell">${esc(c.phone || '-')}</td><td>${c.invoices}</td>
-      <td class="num-cell"><b>${money(c.spent)} ج.م</b></td><td class="num-cell">${c.last_visit ? esc(c.last_visit.slice(0, 10)) : '-'}</td>
-      <td><div class="row-actions"><button class="btn sm" data-view="${c.id}">عرض</button><button class="btn sm" data-edit="${c.id}">${icon('edit')}</button></div></td></tr>`).join('')
-      || `<tr><td colspan="6">${empty('users', 'لا يوجد عملاء', 'العملاء بيتسجلوا تلقائيًا عند البيع باسمهم، أو أضف عميلًا يدويًا')}</td></tr>`;
+      <td class="num-cell"><b>${money(c.spent)} ج.م</b></td>
+      <td class="num-cell">${c.balance > 0 ? `<span class="tag low">عليه ${money(c.balance)}</span>` : c.balance < 0 ? `<span class="tag near">له ${money(-c.balance)}</span>` : '<span class="tag ok">مسدد</span>'}</td>
+      <td class="num-cell">${c.last_visit ? esc(c.last_visit.slice(0, 10)) : '-'}</td>
+      <td><div class="row-actions"><button class="btn sm" data-ledger="${c.id}">${icon('wallet')} الحساب</button><button class="btn sm" data-view="${c.id}">عرض</button><button class="btn sm" data-edit="${c.id}">${icon('edit')}</button></div></td></tr>`).join('')
+      || `<tr><td colspan="7">${empty('users', 'لا يوجد عملاء', 'العملاء بيتسجلوا تلقائيًا عند البيع باسمهم، أو أضف عميلًا يدويًا')}</td></tr>`;
     hydrateIcons(el);
   };
   const load = async () => { rows = await api('/customers?q=' + encodeURIComponent($('#custSearch').value.trim())); draw(); };
@@ -24,6 +26,7 @@ async function customers() {
   $('#custTable').onclick = async (e) => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.edit) custForm(rows.find((c) => c.id === Number(b.dataset.edit)), load);
+    if (b.dataset.ledger) ledgerDialog(Number(b.dataset.ledger), load);
     if (b.dataset.view) {
       const c = await api('/customers/' + b.dataset.view);
       const d = $('#dlg');
@@ -37,6 +40,53 @@ async function customers() {
     }
   };
 }
+// The customer account page: every invoice, payment and refund in one running ledger.
+async function ledgerDialog(id, reload) {
+  const led = await api(`/customers/${id}/ledger`);
+  const d = $('#dlg');
+  const t = led.totals;
+  const bal = t.balance;
+  d.innerHTML = `<div class="dlg-head"><h2>${icon('wallet')} حساب ${esc(led.customer.name)}</h2><button class="x" id="closeDlg">${icon('x')}</button></div>
+    <div class="dlg-body">
+      <div class="ledger-sum">
+        <div><span>إجمالي الفواتير</span><b>${money(t.billed)} ج.م</b></div>
+        <div><span>إجمالي المدفوع</span><b>${money(t.paid)} ج.م</b></div>
+        <div class="${bal > 0 ? 'bad' : 'ok'}"><span>${bal >= 0 ? 'المتبقي عليه' : 'رصيد له'}</span><b>${money(Math.abs(bal))} ج.م</b></div>
+      </div>
+      ${led.movements.length ? `<div class="table-wrap ledger-table"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>مدين</th><th>دائن</th><th>الرصيد</th></tr></thead><tbody>
+        ${led.movements.map((m) => `<tr class="mv-${m.kind}"><td class="num-cell" title="${esc(m.at)}">${esc(m.at.slice(5, 16))}</td>
+          <td>${esc(m.label)}${m.method ? ` <span class="tag ${m.method === 'cash' ? 'ok' : 'near'}">${PAY_LABELS[m.method] || ''}</span>` : ''}${m.note ? `<div class="sub">${esc(m.note)}</div>` : ''}${m.user ? `<div class="sub">${esc(m.user)}</div>` : ''}</td>
+          <td class="num-cell">${m.debit ? money(m.debit) : '-'}</td><td class="num-cell">${m.credit ? money(m.credit) : '-'}</td>
+          <td class="num-cell"><b>${money(m.balance)}</b></td></tr>`).join('')}</tbody></table></div>`
+        : empty('wallet', 'مفيش حركة على الحساب', 'أول فاتورة آجلة أو دفعة هتظهر هنا')}
+    </div>
+    <div class="dlg-foot"><button class="btn primary" id="payBtn">${icon('plus')} تسجيل دفعة</button><button class="btn" id="close2">إغلاق</button></div>`;
+  $('#closeDlg').onclick = $('#close2').onclick = () => d.close();
+  $('#payBtn').onclick = () => paymentForm(led, async () => { await ledgerDialog(id, reload); await reload(); });
+  d.showModal();
+}
+function paymentForm(led, done) {
+  const due = Math.max(0, led.totals.balance);
+  dialog(`دفعة من ${led.customer.name}`, `
+    <p class="muted" style="margin-top:0">المتبقي على العميل حاليًا <b>${money(due)} ج.م</b></p>
+    <label class="field">المبلغ (ج.م) *<input name="amount" type="number" min="0.01" step="0.01" inputmode="decimal" value="${due || ''}" required></label>
+    <div class="field"><span class="lbl">طريقة الدفع</span><div class="pay-methods" id="payMethods2">
+      <button type="button" class="pay active" data-pay="cash">كاش</button>
+      <button type="button" class="pay" data-pay="card">فيزا</button>
+      <button type="button" class="pay" data-pay="instapay">إنستاباي</button></div></div>
+    <label class="field">ملاحظات (اختياري)<input name="note" placeholder="مثال: تسوية آخر الشهر"></label>`,
+  async (f) => {
+    const method = document.querySelector('#payMethods2 .pay.active').dataset.pay;
+    const r = await api(`/customers/${led.customer.id}/payments`, 'POST', { amount: Number(f.amount), method, note: f.note });
+    toast(`تم تسجيل دفعة ${money(r.amount)} ج.م. المتبقي ${money(r.balance)} ج.م`);
+    await done();
+  }, 'تسجيل الدفعة');
+  const d = $('#dlg');
+  d.querySelectorAll('#payMethods2 .pay').forEach((b) => b.addEventListener('click', () => {
+    d.querySelectorAll('#payMethods2 .pay').forEach((x) => x.classList.toggle('active', x === b));
+  }));
+}
+
 function custForm(c, reload) {
   c = c || {};
   dialog(c.id ? 'تعديل عميل' : 'عميل جديد', `
@@ -168,7 +218,8 @@ function purchaseForm(meds, sups, reload) {
 }
 
 /* ---------- reports ---------- */
-const isoDay = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+// Report ranges are business days: the pharmacy day rolls at 02:00 Cairo time.
+const isoDay = (offset) => bizDay(offset);
 async function reports() {
   const el = $('#reports');
   el.innerHTML = `<div class="toolbar"><div class="chips" id="presets">
@@ -192,18 +243,39 @@ async function reports() {
           ${stat('money', 'green', 'صافي المبيعات', money(r.net), `إجمالي ${money(r.revenue)} قبل المرتجعات`)}
           ${stat('receipt', 'blue', 'عدد الفواتير', r.invoices, `متوسط الفاتورة ${money(r.avgInvoice)} ج.م`)}
           ${stat('rotate', 'amber', 'المرتجعات', money(r.returned))}
-          ${stat('trend', r.profit >= 0 ? 'green' : 'red', 'الربح التقديري', money(r.profit), 'المبيعات − المرتجعات − تكلفة المباع')}
+          ${stat('percent', 'blue', 'الخصومات', money(r.discounts || 0), 'خصم على الفواتير')}
+          ${stat('trend', r.profit >= 0 ? 'green' : 'red', 'الربح التقديري', money(r.profit), 'المبيعات − المرتجعات − الخصم − تكلفة المباع')}
+        </div>
+        <div class="grid two">
+          <div class="card"><h2>${icon('wallet')} التحصيل حسب طريقة الدفع</h2>
+            <div class="pay-split">${['cash', 'card', 'instapay'].map((k) => {
+              const row = (r.payments || []).find((p) => p.payment_method === k);
+              return `<div class="psrow"><span class="tag ${k === 'cash' ? 'ok' : 'near'}">${PAY_LABELS[k]}</span><b>${money(row ? row.total : 0)} ج.م</b><span class="muted small">${row ? row.n : 0} فاتورة</span></div>`;
+            }).join('')}</div></div>
+          <div class="card"><h2>${icon('lock')} سجل الورديات</h2><div id="shiftLog"></div></div>
         </div>
         <div class="grid two">
           <div class="card"><h2>${icon('chart')} المبيعات اليومية</h2>
             <div class="bars">${r.daily.map((x, i) => `<div class="bar ${x.date === isoDay(0) ? 'today' : ''}" title="${esc(x.date)}: ${money(x.total)} ج.م (${x.invoices} فاتورة)"><span class="num">${x.total ? Math.round(x.total) : ''}</span><div class="col" style="height:0" data-h="${(x.total / max) * 100}"></div><span class="day">${r.daily.length <= 12 ? dayName(x.date) : x.date.slice(8)}</span></div>`).join('')}</div></div>
           <div class="card"><h2>${icon('pill')} المبيعات حسب التصنيف</h2>
-            ${r.categories.length ? `<div class="toplist">${r.categories.map((c) => `<div class="toprow"><span>${esc(c.category)}</span><span>${money(c.revenue)} ج.م</span><div class="meter" style="grid-column:1/3"><span style="width:${(c.revenue / catMax) * 100}%"></span></div></div>`).join('')}</div>` : empty('pill', 'لا مبيعات في الفترة', 'جرّب فترة أطول')}</div>
+            ${r.categories.length ? `<div class="toplist">${r.categories.map((c) => `<div class="toprow cats"><span>${esc(c.category)}</span><span>${money(c.revenue)} ج.م</span><div class="meter"><span style="width:${(c.revenue / catMax) * 100}%"></span></div></div>`).join('')}</div>` : empty('pill', 'لا مبيعات في الفترة', 'جرّب فترة أطول')}</div>
         </div>
         <div class="card"><h2>${icon('trend')} الأكثر مبيعًا في الفترة</h2>
           ${r.top.length ? `<div class="toplist">${r.top.map((t, i) => `<div class="toprow"><span class="rank">${i + 1}</span><span>${esc(t.name)}</span><span>${t.qty} وحدة · ${money(t.revenue)} ج.م</span><div class="meter"><span style="width:${(t.qty / topMax) * 100}%"></span></div></div>`).join('')}</div>` : empty('receipt', 'لا مبيعات في الفترة', 'جرّب فترة أطول')}</div>`;
       hydrateIcons(body);
       requestAnimationFrame(() => requestAnimationFrame(() => body.querySelectorAll('.col').forEach((c) => (c.style.height = c.dataset.h + '%'))));
+      const shifts = await api('/shifts?limit=8').catch(() => []);
+      const box = body.querySelector('#shiftLog');
+      if (box) {
+        box.innerHTML = shifts.length ? `<div class="table-wrap" style="box-shadow:none"><table><thead><tr><th>الكاشير</th><th>من</th><th>إلى</th><th>مبيعات</th><th>متوقع</th><th>معدود</th><th>الفرق</th></tr></thead><tbody>
+          ${shifts.map((s) => `<tr><td>${esc(s.username || '-')}</td><td class="num-cell">${esc((s.opened_at || '').slice(5, 16))}</td>
+            <td class="num-cell">${s.closed_at ? esc(s.closed_at.slice(5, 16)) : '<span class="tag ok">مفتوحة</span>'}</td>
+            <td class="num-cell">${money(s.sales)}</td><td class="num-cell">${s.expected_cash === null ? '-' : money(s.expected_cash)}</td>
+            <td class="num-cell">${s.counted_cash === null ? '-' : money(s.counted_cash)}</td>
+            <td class="num-cell">${s.difference === null ? '-' : `<span class="tag ${Math.abs(s.difference) < 0.01 ? 'ok' : s.difference < 0 ? 'low' : 'near'}">${s.difference > 0 ? '+' : ''}${money(s.difference)}</span>`}</td></tr>`).join('')}</tbody></table></div>`
+          : empty('lock', 'مفيش ورديات بعد', 'افتح وردية من نقطة البيع قبل أول بيع');
+        hydrateIcons(box);
+      }
     } catch (e) { body.innerHTML = `<div class="card">${empty('warn', 'تعذر تحميل التقرير', esc(e.message))}</div>`; hydrateIcons(body); }
   };
   $('#repGo').onclick = render;

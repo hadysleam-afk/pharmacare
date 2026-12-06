@@ -21,8 +21,30 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-const today = () => new Date().toISOString().slice(0, 10);
-const addDays = (d) => new Date(Date.now() + d * 86400000).toISOString().slice(0, 10);
+// Pharmacy time: every timestamp the shop sees, and every day the reports group by, is Cairo
+// wall-clock time (Africa/Cairo, so Egypt's DST is handled). A sale rung up at 00:30 belongs to that
+// same day and the daily figures close at midnight, not at 02:00.
+const APP_TZ = process.env.APP_TZ || 'Africa/Cairo';
+const STAMP_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+function localStamp(date = new Date()) {
+  const p = {};
+  for (const { type, value } of STAMP_FMT.formatToParts(date)) p[type] = value;
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
+}
+const BIZ_DAY_START = Number(process.env.BIZ_DAY_START_HOUR || 2); // the pharmacy day ends at 02:00
+// Calendar date (expiry checks, date inputs).
+const today = () => localStamp().slice(0, 10);
+// Business date: everything sold before BIZ_DAY_START counts for the previous day.
+const bizToday = () => localStamp(new Date(Date.now() - BIZ_DAY_START * 3600000)).slice(0, 10);
+const addDays = (d, base = today()) => {
+  const [y, m, dd] = base.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, dd + d)).toISOString().slice(0, 10);
+};
+// SQL side of the same rule: business date of a stored timestamp.
+const BIZ = (col) => `date(${col}, '-${BIZ_DAY_START} hours')`;
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
 const isInt = (n) => Number.isInteger(n);
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -37,8 +59,13 @@ function createApp({ db, adminUser, adminPassword }) {
   const LOGIN_MAX_FAILS = 10, LOGIN_WINDOW = 10 * 60 * 1000;
 
   function clientIp(req) {
-    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    return fwd || (req.socket && req.socket.remoteAddress) || 'unknown';
+    // Only trust X-Forwarded-For behind a proxy we control (TRUST_PROXY=1). Any client can send
+    // the header, and trusting it blindly lets an attacker rotate the key and dodge the login throttle.
+    if (process.env.TRUST_PROXY === '1') {
+      const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      if (fwd) return fwd;
+    }
+    return (req.socket && req.socket.remoteAddress) || 'unknown';
   }
   function loginLimited(ip) {
     const r = loginFails.get(ip);
@@ -75,7 +102,7 @@ function createApp({ db, adminUser, adminPassword }) {
   /* ---------- users & auth ---------- */
   function insertUser(username, password, role) {
     const salt = newSalt();
-    const r = run('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)', username, hashPassword(password, salt), salt, role);
+    const r = run('INSERT INTO users (username, pass_hash, salt, role, created_at) VALUES (?,?,?,?,?)', username, hashPassword(password, salt), salt, role, localStamp());
     return one('SELECT id, username, role, active, created_at FROM users WHERE id = ?', r.lastInsertRowid);
   }
   // First run: bootstrap the admin account from the environment.
@@ -123,6 +150,10 @@ function createApp({ db, adminUser, adminPassword }) {
 
   function validateMedicine(b) {
     if (!b || typeof b.name !== 'string' || !b.name.trim()) throw new HttpError(400, 'اسم الدواء مطلوب');
+    if (b.name.trim().length > 160) throw new HttpError(400, 'اسم الدواء أطول من المسموح (160 حرف)');
+    if (String(b.generic || '').trim().length > 160) throw new HttpError(400, 'الاسم العلمي أطول من المسموح (160 حرف)');
+    if (String(b.category || '').trim().length > 60) throw new HttpError(400, 'التصنيف أطول من المسموح (60 حرف)');
+    if (String(b.barcode || '').trim().length > 64) throw new HttpError(400, 'الباركود أطول من المسموح (64 حرف)');
     const price = Number(b.price);
     if (!Number.isFinite(price) || price < 0) throw new HttpError(400, 'السعر غير صحيح');
     const min = b.min_stock === undefined || b.min_stock === '' ? 10 : Number(b.min_stock);
@@ -147,8 +178,8 @@ function createApp({ db, adminUser, adminPassword }) {
 
   function insertBatch(medicineId, b, { supplierId = null, purchaseId = null } = {}) {
     const v = validateBatchInput(medicineId, b);
-    const r = run('INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost, supplier, supplier_id, purchase_id) VALUES (?,?,?,?,?,?,?,?)',
-      medicineId, v.batchNo, v.expiry, v.qty, v.cost, String(b.supplier || '').trim(), supplierId, purchaseId);
+    const r = run('INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost, supplier, supplier_id, purchase_id, received_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      medicineId, v.batchNo, v.expiry, v.qty, v.cost, String(b.supplier || '').trim(), supplierId, purchaseId, localStamp());
     return one('SELECT * FROM batches WHERE id = ?', r.lastInsertRowid);
   }
 
@@ -159,7 +190,7 @@ function createApp({ db, adminUser, adminPassword }) {
     const found = one('SELECT id FROM customers WHERE name = ?', n);
     if (found) return found.id;
     try {
-      return Number(run('INSERT INTO customers (name) VALUES (?)', n).lastInsertRowid);
+      return Number(run('INSERT INTO customers (name, created_at) VALUES (?,?)', n, localStamp()).lastInsertRowid);
     } catch (e) {
       if (/UNIQUE/.test(e.message)) return one('SELECT id FROM customers WHERE name = ?', n).id;
       throw e;
@@ -171,7 +202,7 @@ function createApp({ db, adminUser, adminPassword }) {
     const found = one('SELECT id FROM suppliers WHERE name = ?', n);
     if (found) return found.id;
     try {
-      return Number(run('INSERT INTO suppliers (name) VALUES (?)', n).lastInsertRowid);
+      return Number(run('INSERT INTO suppliers (name, created_at) VALUES (?,?)', n, localStamp()).lastInsertRowid);
     } catch (e) {
       if (/UNIQUE/.test(e.message)) return one('SELECT id FROM suppliers WHERE name = ?', n).id;
       throw e;
@@ -190,6 +221,13 @@ function createApp({ db, adminUser, adminPassword }) {
       merged.set(id, (merged.get(id) || 0) + qty);
     }
     const customerName = String(body.customer || '').trim();
+    const discountIn = body.discount === undefined || body.discount === null || body.discount === '' ? 0 : Number(body.discount);
+    if (!Number.isFinite(discountIn) || discountIn < 0) throw new HttpError(400, 'الخصم غير صحيح');
+    const payment = parsePayment(body.payment_method);
+    const paidIn = body.paid === undefined || body.paid === null || body.paid === '' ? null : Number(body.paid);
+    if (paidIn !== null && (!Number.isFinite(paidIn) || paidIn < 0)) throw new HttpError(400, 'المبلغ المدفوع غير صحيح');
+    const shift = openShiftOf(user.id);
+    if (!shift) throw new HttpError(400, 'افتح وردية الأول قبل ما تبدأ البيع');
     return tx(() => {
       const lines = [];
       let total = 0;
@@ -208,9 +246,19 @@ function createApp({ db, adminUser, adminPassword }) {
         }
         total += med.price * need;
       }
-      total = round2(total);
+      const subtotal = round2(total);
+      const discount = round2(discountIn);
+      if (discount > subtotal) throw new HttpError(400, 'الخصم أكبر من إجمالي الفاتورة');
+      const net = round2(subtotal - discount);
+      const paid = paidIn === null ? net : round2(paidIn);
+      if (paid > net && payment !== 'cash') throw new HttpError(400, 'الباقي للعميل بيتحسب في الكاش بس');
+      const changeDue = paid > net ? round2(paid - net) : 0;
+      const due = round2(net - paid);
+      // Selling on account needs a name to hang the debt on.
+      if (due > 0 && !customerName) throw new HttpError(400, 'الفاتورة فيها مبلغ غير مدفوع: اكتب اسم العميل');
       const customerId = findOrCreateCustomer(customerName);
-      const sale = run('INSERT INTO sales (total, customer, customer_id, user_id) VALUES (?,?,?,?)', total, customerName, customerId, user.id);
+      const sale = run(`INSERT INTO sales (created_at, total, discount, payment_method, paid, change_due, shift_id, customer, customer_id, user_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`, localStamp(), net, discount, payment, paid, changeDue, shift.id, customerName, customerId, user.id);
       for (const l of lines) {
         run('UPDATE batches SET qty = qty - ? WHERE id = ?', l.take, l.batch.id);
         run('INSERT INTO sale_items (sale_id, medicine_id, batch_id, qty, price) VALUES (?,?,?,?,?)',
@@ -221,7 +269,8 @@ function createApp({ db, adminUser, adminPassword }) {
   }
 
   function getSale(id) {
-    const sale = one(`SELECT s.*, u.username AS cashier,
+    const sale = one(`SELECT s.*, COALESCE(s.paid, s.total) AS paid, ROUND(MAX(s.total - COALESCE(s.paid, s.total), 0), 2) AS due,
+        u.username AS cashier,
         COALESCE((SELECT SUM(r.total) FROM returns r WHERE r.sale_id = s.id), 0) AS refunded
       FROM sales s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`, id);
     if (!sale) throw new HttpError(404, 'الفاتورة غير موجودة');
@@ -232,7 +281,8 @@ function createApp({ db, adminUser, adminPassword }) {
   }
 
   function listSales() {
-    return q(`SELECT s.*, u.username AS cashier,
+    return q(`SELECT s.*, COALESCE(s.paid, s.total) AS paid, ROUND(MAX(s.total - COALESCE(s.paid, s.total), 0), 2) AS due,
+        u.username AS cashier,
         (SELECT SUM(qty) FROM sale_items WHERE sale_id = s.id) AS items,
         COALESCE((SELECT SUM(r.total) FROM returns r WHERE r.sale_id = s.id), 0) AS refunded
       FROM sales s LEFT JOIN users u ON u.id = s.user_id ORDER BY s.id DESC LIMIT 100`);
@@ -245,6 +295,9 @@ function createApp({ db, adminUser, adminPassword }) {
     const items = body && body.items;
     if (!Array.isArray(items) || items.length === 0) throw new HttpError(400, 'حدد الأصناف المرتجعة');
     const reason = String(body.reason || '').trim();
+    // A discounted invoice refunds at the price actually paid, not the shelf price.
+    const soldSubtotal = one('SELECT COALESCE(SUM(qty * price),0) AS v FROM sale_items WHERE sale_id = ?', saleId).v;
+    const ratio = soldSubtotal > 0 ? sale.total / soldSubtotal : 1;
     return tx(() => {
       const lines = [];
       let total = 0;
@@ -257,13 +310,13 @@ function createApp({ db, adminUser, adminPassword }) {
         const already = one('SELECT COALESCE(SUM(qty),0) AS n FROM return_items WHERE sale_item_id = ?', siId).n;
         if (qty > si.qty - already) throw new HttpError(409, `المرتجع من ${si.name} أكبر من المباع المتبقي (${si.qty - already})`);
         lines.push({ si, qty });
-        total += qty * si.price;
+        total += qty * si.price * ratio;
       }
       total = round2(total);
-      const ret = run('INSERT INTO returns (sale_id, user_id, total, reason) VALUES (?,?,?,?)', saleId, user.id, total, reason);
+      const ret = run('INSERT INTO returns (sale_id, user_id, total, reason, created_at) VALUES (?,?,?,?,?)', saleId, user.id, total, reason, localStamp());
       for (const { si, qty } of lines) {
         run('INSERT INTO return_items (return_id, sale_item_id, medicine_id, batch_id, qty, price) VALUES (?,?,?,?,?,?)',
-          ret.lastInsertRowid, si.id, si.medicine_id, si.batch_id, qty, si.price);
+          ret.lastInsertRowid, si.id, si.medicine_id, si.batch_id, qty, round2(si.price * ratio));
         // Restock only if the batch is still valid; expired stock is written off, not resold.
         if (si.expiry >= today()) run('UPDATE batches SET qty = qty + ? WHERE id = ?', qty, si.batch_id);
       }
@@ -282,6 +335,50 @@ function createApp({ db, adminUser, adminPassword }) {
   function listReturns() {
     return q(`SELECT r.*, u.username AS cashier, s.customer FROM returns r
       LEFT JOIN users u ON u.id = r.user_id JOIN sales s ON s.id = r.sale_id ORDER BY r.id DESC LIMIT 100`);
+  }
+
+  /* ---------- write-offs: withdraw / dispose a batch ---------- */
+  // A write-off takes stock out of a batch without a sale: expired boxes pulled off the shelf,
+  // damaged stock, or goods sent back to the supplier. It is the only way a batch qty goes down
+  // outside a sale, and the only way an expiry alert can be cleared.
+  function writeoffBatch(batchId, body, user) {
+    const b = one('SELECT b.*, m.name FROM batches b JOIN medicines m ON m.id = b.medicine_id WHERE b.id = ?', batchId);
+    if (!b) throw new HttpError(404, 'الدفعة غير موجودة');
+    if (!b.qty) throw new HttpError(400, 'الدفعة كميتها صفر بالفعل');
+    const v = body || {};
+    const qty = v.qty === undefined || v.qty === null || v.qty === '' ? b.qty : Number(v.qty);
+    if (!isInt(qty) || qty <= 0) throw new HttpError(400, 'كمية السحب لازم تكون رقم صحيح أكبر من صفر');
+    if (qty > b.qty) throw new HttpError(400, `الكمية أكبر من المتاح في الدفعة (${b.qty} وحدة)`);
+    const reason = String(v.reason || '').trim().slice(0, 80);
+    if (!reason) throw new HttpError(400, 'سبب السحب مطلوب');
+    const note = String(v.note || '').trim().slice(0, 200);
+    const cost = round2(qty * b.cost);
+    const id = tx(() => {
+      run('UPDATE batches SET qty = qty - ? WHERE id = ?', qty, b.id);
+      return run('INSERT INTO writeoffs (batch_id, medicine_id, qty, cost, reason, note, user_id, created_at) VALUES (?,?,?,?,?,?,?,?)',
+        b.id, b.medicine_id, qty, cost, reason, note, user.id, localStamp()).lastInsertRowid;
+    });
+    return { ok: true, id, medicine: b.name, batch_no: b.batch_no, qty, cost, remaining: b.qty - qty };
+  }
+
+  function undoWriteoff(id, user) {
+    const w = one('SELECT w.*, m.name FROM writeoffs w JOIN medicines m ON m.id = w.medicine_id WHERE w.id = ?', id);
+    if (!w) throw new HttpError(404, 'عملية السحب غير موجودة');
+    if (w.reversed_at) throw new HttpError(400, 'تم التراجع عن هذه العملية بالفعل');
+    tx(() => {
+      run('UPDATE batches SET qty = qty + ? WHERE id = ?', w.qty, w.batch_id);
+      run('UPDATE writeoffs SET reversed_at = ?, reversed_by = ? WHERE id = ?', localStamp(), user.id, w.id);
+    });
+    return { ok: true, id: w.id, medicine: w.name, qty: w.qty };
+  }
+
+  function listWriteoffs(limit = 20) {
+    const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
+    return q(`SELECT w.id, w.batch_id, w.qty, w.cost, w.reason, w.note, w.created_at, w.reversed_at,
+        m.name AS medicine, b.batch_no, b.expiry, u.username
+      FROM writeoffs w JOIN medicines m ON m.id = w.medicine_id
+      LEFT JOIN batches b ON b.id = w.batch_id LEFT JOIN users u ON u.id = w.user_id
+      ORDER BY w.id DESC LIMIT ?`, n);
   }
 
   /* ---------- purchases ---------- */
@@ -306,7 +403,7 @@ function createApp({ db, adminUser, adminPassword }) {
         lines.push({ medId, v });
       }
       const total = round2(lines.reduce((s, l) => s + l.v.qty * l.v.cost, 0));
-      const p = run('INSERT INTO purchases (supplier_id, user_id, total) VALUES (?,?,?)', supplierId, user.id, total);
+      const p = run('INSERT INTO purchases (supplier_id, user_id, total, created_at) VALUES (?,?,?,?)', supplierId, user.id, total, localStamp());
       const supplierName = supplierId ? one('SELECT name FROM suppliers WHERE id = ?', supplierId).name : '';
       for (const l of lines) {
         const batch = insertBatch(l.medId, { qty: l.v.qty, expiry: l.v.expiry, cost: l.v.cost, batch_no: l.v.batchNo, supplier: supplierName },
@@ -334,31 +431,151 @@ function createApp({ db, adminUser, adminPassword }) {
       ORDER BY p.id DESC LIMIT 100`);
   }
 
+  /* ---------- customer account (ledger) ---------- */
+  // A customer's account is a plain running ledger: every invoice is a debit, every payment and
+  // every refund a credit. The balance is what they still owe (negative = the shop owes them).
+  function customerLedger(id) {
+    const c = one('SELECT * FROM customers WHERE id = ?', id);
+    if (!c) throw new HttpError(404, 'العميل غير موجود');
+    const sales = q(`SELECT s.id, s.created_at, s.total, MIN(COALESCE(s.paid, s.total), s.total) AS paid, s.payment_method
+      FROM sales s WHERE s.customer_id = ? ORDER BY s.id`, id);
+    const rets = q(`SELECT r.id, r.sale_id, r.created_at, r.total FROM returns r JOIN sales s ON s.id = r.sale_id
+      WHERE s.customer_id = ? ORDER BY r.id`, id);
+    const pays = q(`SELECT p.*, u.username FROM customer_payments p LEFT JOIN users u ON u.id = p.user_id
+      WHERE p.customer_id = ? ORDER BY p.id`, id);
+    const moves = [];
+    for (const s of sales) {
+      moves.push({ at: s.created_at, kind: 'invoice', ref: s.id, label: `فاتورة #${s.id}`, method: s.payment_method, debit: round2(s.total), credit: round2(s.paid), note: '' });
+    }
+    for (const r of rets) moves.push({ at: r.created_at, kind: 'return', ref: r.sale_id, label: `مرتجع فاتورة #${r.sale_id}`, debit: 0, credit: round2(r.total), note: '' });
+    for (const p of pays) moves.push({ at: p.created_at, kind: 'payment', ref: p.id, label: 'دفعة', method: p.method, debit: 0, credit: round2(p.amount), note: p.note || '', user: p.username || '' });
+    moves.sort((a, b) => (a.at === b.at ? (a.kind === 'invoice' ? -1 : 1) : a.at < b.at ? -1 : 1));
+    let bal = 0;
+    for (const m of moves) { bal = round2(bal + m.debit - m.credit); m.balance = bal; }
+    return {
+      customer: c,
+      movements: moves,
+      totals: {
+        billed: round2(sales.reduce((t, s) => t + s.total, 0)),
+        paid: round2(sales.reduce((t, s) => t + s.paid, 0) + pays.reduce((t, p) => t + p.amount, 0)),
+        refunded: round2(rets.reduce((t, r) => t + r.total, 0)),
+        balance: bal,
+      },
+      invoices: sales.length,
+      last_payment: pays.length ? pays[pays.length - 1].created_at : null,
+    };
+  }
+  function recordCustomerPayment(id, body, user) {
+    const c = one('SELECT * FROM customers WHERE id = ?', id);
+    if (!c) throw new HttpError(404, 'العميل غير موجود');
+    const amount = Number(body && body.amount);
+    if (!Number.isFinite(amount) || amount <= 0) throw new HttpError(400, 'مبلغ الدفعة غير صحيح');
+    const method = parsePayment(body.method);
+    const note = String((body && body.note) || '').trim().slice(0, 200);
+    const shift = openShiftOf(user.id);
+    const r = run('INSERT INTO customer_payments (customer_id, user_id, shift_id, amount, method, note, created_at) VALUES (?,?,?,?,?,?,?)',
+      id, user.id, shift ? shift.id : null, round2(amount), method, note, localStamp());
+    const led = customerLedger(id);
+    return { ok: true, id: Number(r.lastInsertRowid), amount: round2(amount), balance: led.totals.balance };
+  }
+
+  /* ---------- shifts (cash drawer) ---------- */
+  const PAYMENTS = ['cash', 'card', 'instapay'];
+  const PAYMENT_LABELS = { cash: 'كاش', card: 'فيزا', instapay: 'إنستاباي' };
+  function parsePayment(v) {
+    const p = String(v === undefined || v === null || v === '' ? 'cash' : v).trim();
+    if (!PAYMENTS.includes(p)) throw new HttpError(400, 'طريقة الدفع غير صحيحة');
+    return p;
+  }
+  function openShiftOf(userId) {
+    return one('SELECT * FROM shifts WHERE user_id = ? AND closed_at IS NULL ORDER BY id DESC LIMIT 1', userId) || null;
+  }
+  // Expected cash = opening float + cash taken in − cash refunded, all inside the shift window.
+  function shiftTotals(shift) {
+    const from = shift.opened_at, to = shift.closed_at || localStamp();
+    const all = one(`SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS v,
+        COALESCE(SUM(MAX(ROUND(total - COALESCE(paid, total), 2), 0)),0) AS due FROM sales WHERE shift_id = ?`, shift.id);
+    // Cash in the drawer = what customers actually handed over (paid minus change), not the invoice total.
+    const cash = one(`SELECT COALESCE(SUM(COALESCE(paid, total) - change_due),0) AS v FROM sales
+      WHERE shift_id = ? AND payment_method = 'cash'`, shift.id);
+    const collections = one('SELECT COALESCE(SUM(amount),0) AS v FROM customer_payments WHERE shift_id = ? AND method = ?', shift.id, 'cash').v;
+    const refunds = one(`SELECT COALESCE(SUM(r.total),0) AS v FROM returns r JOIN sales s ON s.id = r.sale_id
+      WHERE s.payment_method = 'cash' AND r.created_at >= ? AND r.created_at <= ?`, from, to).v;
+    return {
+      from, to, invoices: all.n, sales: round2(all.v), due: round2(all.due),
+      cashSales: round2(cash.v), collections: round2(collections), cashRefunds: round2(refunds),
+      expected: round2(shift.opening_float + cash.v + collections - refunds),
+    };
+  }
+  function currentShift(user) {
+    const shift = openShiftOf(user.id);
+    return shift ? { open: shift, totals: shiftTotals(shift) } : { open: null };
+  }
+  function openShift(body, user) {
+    if (openShiftOf(user.id)) throw new HttpError(409, 'فيه وردية مفتوحة بالفعل. اقفلها الأول');
+    const f = body && body.opening_float !== undefined && body.opening_float !== '' ? Number(body.opening_float) : 0;
+    if (!Number.isFinite(f) || f < 0) throw new HttpError(400, 'رصيد بداية الوردية غير صحيح');
+    run('INSERT INTO shifts (user_id, opened_at, opening_float) VALUES (?,?,?)', user.id, localStamp(), round2(f));
+    return currentShift(user);
+  }
+  function closeShift(id, body, user) {
+    const shift = one('SELECT * FROM shifts WHERE id = ?', id);
+    if (!shift) throw new HttpError(404, 'الوردية غير موجودة');
+    if (shift.closed_at) throw new HttpError(400, 'الوردية مقفولة بالفعل');
+    if (shift.user_id !== user.id && user.role !== 'admin') throw new HttpError(403, 'تقدر تقفل ورديتك بس');
+    const counted = Number(body && body.counted_cash);
+    if (!Number.isFinite(counted) || counted < 0) throw new HttpError(400, 'النقدية المعدودة غير صحيحة');
+    const note = String((body && body.note) || '').trim().slice(0, 200);
+    const t = shiftTotals(shift);
+    run('UPDATE shifts SET closed_at = ?, expected_cash = ?, counted_cash = ?, difference = ?, note = ? WHERE id = ?',
+      localStamp(), t.expected, round2(counted), round2(counted - t.expected), note, shift.id);
+    return { ...one('SELECT * FROM shifts WHERE id = ?', shift.id), totals: t };
+  }
+  function listShifts(limit = 50) {
+    const n = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    return q(`SELECT s.*, u.username,
+        (SELECT COUNT(*) FROM sales WHERE shift_id = s.id) AS invoices,
+        COALESCE((SELECT SUM(total) FROM sales WHERE shift_id = s.id), 0) AS sales
+      FROM shifts s LEFT JOIN users u ON u.id = s.user_id ORDER BY s.id DESC LIMIT ?`, n);
+  }
+
   /* ---------- alerts & dashboard ---------- */
   function alerts() {
     const t = today();
     const lowStock = q(medicineSelect + ' WHERE m.active = 1', t, t, t).filter((m) => m.stock <= m.min_stock);
-    const nearExpiry = q(`SELECT b.id, b.batch_no, b.expiry, b.qty, m.name FROM batches b JOIN medicines m ON m.id = b.medicine_id
-      WHERE b.qty > 0 AND b.expiry >= ? AND b.expiry <= ? ORDER BY b.expiry`, t, addDays(NEAR_DAYS));
-    const expired = q(`SELECT b.id, b.batch_no, b.expiry, b.qty, m.name FROM batches b JOIN medicines m ON m.id = b.medicine_id
-      WHERE b.qty > 0 AND b.expiry < ? ORDER BY b.expiry`, t);
+    // Every alert row carries the batch qty and the medicine's total valid stock (all non-expired
+    // batches), so the pharmacist sees "this batch" and "what the shelf actually has" side by side.
+    const TOTAL_STOCK = `(SELECT COALESCE(SUM(b2.qty),0) FROM batches b2 WHERE b2.medicine_id = m.id AND b2.expiry >= ?) AS total_stock`;
+    const nearExpiry = q(`SELECT b.id, b.medicine_id, b.batch_no, b.expiry, b.qty, b.cost, m.name, ${TOTAL_STOCK}
+      FROM batches b JOIN medicines m ON m.id = b.medicine_id
+      WHERE b.qty > 0 AND b.expiry >= ? AND b.expiry <= ? ORDER BY b.expiry`, t, t, addDays(NEAR_DAYS));
+    const expired = q(`SELECT b.id, b.medicine_id, b.batch_no, b.expiry, b.qty, b.cost, m.name, ${TOTAL_STOCK}
+      FROM batches b JOIN medicines m ON m.id = b.medicine_id
+      WHERE b.qty > 0 AND b.expiry < ? ORDER BY b.expiry`, t, t);
     return { lowStock, nearExpiry, expired, nearDays: NEAR_DAYS };
   }
 
   function dashboard() {
     const a = alerts();
     const t = today();
-    const day = one("SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS total FROM sales WHERE date(created_at) = ?", t);
-    const month = one("SELECT COALESCE(SUM(total),0) AS total FROM sales WHERE strftime('%Y-%m', created_at) = ?", t.slice(0, 7));
+    const bd = bizToday();
+    const day = one(`SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS total FROM sales WHERE ${BIZ('created_at')} = ?`, bd);
+    const month = one(`SELECT COALESCE(SUM(total),0) AS total FROM sales WHERE strftime('%Y-%m', created_at, '-${BIZ_DAY_START} hours') = ?`, bd.slice(0, 7));
     const stockValue = one('SELECT COALESCE(SUM(b.qty * m.price),0) AS v FROM batches b JOIN medicines m ON m.id = b.medicine_id WHERE b.expiry >= ?', t).v;
+    // Same stock at cost price, so the pharmacist sees what the shelf cost vs what it would sell for.
+    const stockValueCost = one('SELECT COALESCE(SUM(b.qty * b.cost),0) AS v FROM batches b WHERE b.expiry >= ?', t).v;
     const expiredLoss = one('SELECT COALESCE(SUM(b.qty * b.cost),0) AS v FROM batches b WHERE b.expiry < ?', t).v;
+    // Everything customers still owe: unpaid invoice balances, less refunds and payments.
+    const receivables = one(`SELECT COALESCE(SUM(MAX(ROUND(s.total - COALESCE(s.paid, s.total), 2), 0)),0)
+      - COALESCE((SELECT SUM(r.total) FROM returns r JOIN sales s2 ON s2.id = r.sale_id WHERE s2.customer_id IS NOT NULL),0)
+      - COALESCE((SELECT SUM(amount) FROM customer_payments),0) AS v FROM sales s WHERE s.customer_id IS NOT NULL`).v;
     const top = q(`SELECT m.name, SUM(si.qty) AS qty FROM sale_items si JOIN medicines m ON m.id = si.medicine_id
       GROUP BY m.id ORDER BY qty DESC LIMIT 5`);
-    const rows = q("SELECT date(created_at) AS d, SUM(total) AS total, COUNT(*) AS n FROM sales WHERE date(created_at) >= ? GROUP BY d", addDays(-6));
+    const rows = q(`SELECT ${BIZ('created_at')} AS d, SUM(total) AS total, COUNT(*) AS n FROM sales WHERE ${BIZ('created_at')} >= ? GROUP BY d`, addDays(-6, bd));
     const byDay = new Map(rows.map((r) => [r.d, r]));
     const daily = [];
     for (let i = 6; i >= 0; i--) {
-      const d = addDays(-i);
+      const d = addDays(-i, bd);
       const r = byDay.get(d);
       daily.push({ date: d, total: r ? r.total : 0, invoices: r ? r.n : 0 });
     }
@@ -367,8 +584,10 @@ function createApp({ db, adminUser, adminPassword }) {
       daily,
       stockStatus: { ok: Math.max(0, totalMeds - a.lowStock.length), low: a.lowStock.length, expired: a.expired.length },
       medicines: totalMeds,
-      todaySales: day.total, todayInvoices: day.n, monthSales: month.total, stockValue, expiredLoss,
-      lowStockCount: a.lowStock.length, nearExpiryCount: a.nearExpiry.length, expiredCount: a.expired.length, top,
+      todaySales: day.total, todayInvoices: day.n, monthSales: month.total, stockValue, stockValueCost, expiredLoss,
+      businessDate: bd, dayStartHour: BIZ_DAY_START,
+      lowStockCount: a.lowStock.length, nearExpiryCount: a.nearExpiry.length, expiredCount: a.expired.length,
+      receivables: round2(receivables), top,
     };
   }
 
@@ -378,16 +597,23 @@ function createApp({ db, adminUser, adminPassword }) {
     if (from > to) throw new HttpError(400, 'تاريخ البداية بعد تاريخ النهاية');
     const spanDays = Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
     if (spanDays > 366) throw new HttpError(400, 'الفترة أطول من سنة');
-    const totals = one(`SELECT COUNT(*) AS invoices, COALESCE(SUM(total),0) AS revenue FROM sales
-      WHERE date(created_at) >= ? AND date(created_at) <= ?`, from, to);
-    const returned = one(`SELECT COALESCE(SUM(r.total),0) AS v FROM returns r WHERE date(r.created_at) >= ? AND date(r.created_at) <= ?`, from, to).v;
+    const totals = one(`SELECT COUNT(*) AS invoices, COALESCE(SUM(total),0) AS revenue, COALESCE(SUM(discount),0) AS discounts FROM sales
+      WHERE ${BIZ('created_at')} >= ? AND ${BIZ('created_at')} <= ?`, from, to);
+    const returned = one(`SELECT COALESCE(SUM(r.total),0) AS v FROM returns r WHERE ${BIZ('r.created_at')} >= ? AND ${BIZ('r.created_at')} <= ?`, from, to).v;
     const cogs = one(`SELECT COALESCE(SUM(si.qty * b.cost),0) AS v FROM sale_items si
       JOIN sales s ON s.id = si.sale_id JOIN batches b ON b.id = si.batch_id
-      WHERE date(s.created_at) >= ? AND date(s.created_at) <= ?`, from, to).v;
-    const rows = q(`SELECT date(created_at) AS d, SUM(total) AS total, COUNT(*) AS n FROM sales
-      WHERE date(created_at) >= ? AND date(created_at) <= ? GROUP BY d`, from, to);
-    const retRows = q(`SELECT date(created_at) AS d, SUM(total) AS total FROM returns
-      WHERE date(created_at) >= ? AND date(created_at) <= ? GROUP BY d`, from, to);
+      WHERE ${BIZ('s.created_at')} >= ? AND ${BIZ('s.created_at')} <= ?`, from, to).v;
+    // A returned unit goes back on the shelf (see createReturn), so its cost was never consumed and
+    // must not be counted as cost of goods sold. Expired returns are not restocked, so they stay in COGS.
+    const returnedCogs = one(`SELECT COALESCE(SUM(ri.qty * b.cost),0) AS v FROM return_items ri
+      JOIN returns r ON r.id = ri.return_id JOIN batches b ON b.id = ri.batch_id
+      WHERE ${BIZ('r.created_at')} >= ? AND ${BIZ('r.created_at')} <= ? AND b.expiry >= date(r.created_at)`, from, to).v;
+    const rows = q(`SELECT ${BIZ('created_at')} AS d, SUM(total) AS total, COUNT(*) AS n FROM sales
+      WHERE ${BIZ('created_at')} >= ? AND ${BIZ('created_at')} <= ? GROUP BY d`, from, to);
+    const retRows = q(`SELECT ${BIZ('created_at')} AS d, SUM(total) AS total FROM returns
+      WHERE ${BIZ('created_at')} >= ? AND ${BIZ('created_at')} <= ? GROUP BY d`, from, to);
+    const payments = q(`SELECT payment_method, COUNT(*) AS n, COALESCE(SUM(total),0) AS total FROM sales
+      WHERE ${BIZ('created_at')} >= ? AND ${BIZ('created_at')} <= ? GROUP BY payment_method`, from, to);
     const byDay = new Map(rows.map((r) => [r.d, r]));
     const retByDay = new Map(retRows.map((r) => [r.d, r.total]));
     const daily = [];
@@ -398,33 +624,40 @@ function createApp({ db, adminUser, adminPassword }) {
     }
     const top = q(`SELECT m.name, SUM(si.qty) AS qty, SUM(si.qty * si.price) AS revenue FROM sale_items si
       JOIN sales s ON s.id = si.sale_id JOIN medicines m ON m.id = si.medicine_id
-      WHERE date(s.created_at) >= ? AND date(s.created_at) <= ? GROUP BY m.id ORDER BY qty DESC LIMIT 10`, from, to);
+      WHERE ${BIZ('s.created_at')} >= ? AND ${BIZ('s.created_at')} <= ? GROUP BY m.id ORDER BY qty DESC LIMIT 10`, from, to);
     const categories = q(`SELECT COALESCE(NULLIF(m.category,''),'غير مصنف') AS category, SUM(si.qty * si.price) AS revenue, SUM(si.qty) AS qty
       FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN medicines m ON m.id = si.medicine_id
-      WHERE date(s.created_at) >= ? AND date(s.created_at) <= ? GROUP BY category ORDER BY revenue DESC`, from, to);
+      WHERE ${BIZ('s.created_at')} >= ? AND ${BIZ('s.created_at')} <= ? GROUP BY category ORDER BY revenue DESC`, from, to);
     return {
       range: { from, to },
-      revenue: totals.revenue, invoices: totals.invoices, returned,
+      revenue: totals.revenue, invoices: totals.invoices, returned, discounts: totals.discounts, payments,
       net: round2(totals.revenue - returned),
-      profit: round2(totals.revenue - returned - cogs),
+      profit: round2(totals.revenue - returned - cogs + returnedCogs),
       avgInvoice: totals.invoices ? round2(totals.revenue / totals.invoices) : 0,
-      daily, top, categories,
+      daily, top, categories, businessDate: bizToday(), dayStartHour: BIZ_DAY_START,
     };
   }
 
   /* ---------- CSV export ---------- */
-  const csvCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const csvCell = (v) => {
+    let s = String(v ?? '');
+    // Excel/Sheets run a cell that starts with = + - @ (or tab/CR), so neutralise it on export.
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
   const toCsv = (header, rows) => '\uFEFF' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 
   function exportSales(from, to) {
     if (!isDate(from) || !isDate(to) || from > to) throw new HttpError(400, 'فترة غير صحيحة');
-    const rows = q(`SELECT s.id, s.created_at, s.customer, u.username AS cashier, s.total,
+    const rows = q(`SELECT s.id, s.created_at, s.customer, u.username AS cashier, s.total, s.discount, s.payment_method,
+        COALESCE(s.paid, s.total) AS paid, s.change_due, ROUND(s.total - COALESCE(s.paid, s.total), 2) AS due,
         (SELECT SUM(qty) FROM sale_items WHERE sale_id = s.id) AS items,
         COALESCE((SELECT SUM(r.total) FROM returns r WHERE r.sale_id = s.id), 0) AS refunded
       FROM sales s LEFT JOIN users u ON u.id = s.user_id
-      WHERE date(s.created_at) >= ? AND date(s.created_at) <= ? ORDER BY s.id`, from, to);
-    return toCsv(['رقم الفاتورة', 'التاريخ (UTC)', 'العميل', 'الكاشير', 'عدد الوحدات', 'الإجمالي', 'المرتجع', 'الصافي'],
-      rows.map((r) => [r.id, r.created_at, r.customer, r.cashier || '', r.items, r.total, r.refunded, round2(r.total - r.refunded)]));
+      WHERE ${BIZ('s.created_at')} >= ? AND ${BIZ('s.created_at')} <= ? ORDER BY s.id`, from, to);
+    return toCsv(['رقم الفاتورة', 'التاريخ', 'العميل', 'الكاشير', 'طريقة الدفع', 'عدد الوحدات', 'الخصم', 'الإجمالي', 'المدفوع', 'الباقي للعميل', 'المتبقي على العميل', 'المرتجع', 'الصافي'],
+      rows.map((r) => [r.id, r.created_at, r.customer, r.cashier || '', PAYMENT_LABELS[r.payment_method] || r.payment_method || 'كاش',
+        r.items, r.discount || 0, r.total, r.paid, r.change_due || 0, r.due || 0, r.refunded, round2(r.total - r.refunded)]));
   }
 
   function exportInventory() {
@@ -437,7 +670,7 @@ function createApp({ db, adminUser, adminPassword }) {
       FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
       LEFT JOIN suppliers s ON s.id = p.supplier_id JOIN medicines m ON m.id = pi.medicine_id JOIN batches b ON b.id = pi.batch_id
       ORDER BY p.id DESC`);
-    return toCsv(['فاتورة الشراء', 'التاريخ (UTC)', 'المورد', 'الصنف', 'التشغيلة', 'الانتهاء', 'الكمية', 'تكلفة الوحدة', 'الإجمالي'],
+    return toCsv(['فاتورة الشراء', 'التاريخ', 'المورد', 'الصنف', 'التشغيلة', 'الانتهاء', 'الكمية', 'تكلفة الوحدة', 'الإجمالي'],
       rows.map((r) => [r.id, r.created_at, r.supplier || '', r.medicine, r.batch_no, r.expiry, r.qty, r.cost, round2(r.qty * r.cost)]));
   }
 
@@ -711,12 +944,15 @@ function createApp({ db, adminUser, adminPassword }) {
     customers: ['id', 'name', 'phone', 'notes', 'created_at'],
     medicines: ['id', 'name', 'generic', 'category', 'barcode', 'price', 'min_stock', 'active'],
     batches: ['id', 'medicine_id', 'batch_no', 'expiry', 'qty', 'cost', 'supplier', 'supplier_id', 'purchase_id', 'received_at'],
-    sales: ['id', 'created_at', 'total', 'customer', 'customer_id', 'user_id'],
+    sales: ['id', 'created_at', 'total', 'discount', 'payment_method', 'paid', 'change_due', 'shift_id', 'customer', 'customer_id', 'user_id'],
+    customer_payments: ['id', 'customer_id', 'user_id', 'shift_id', 'amount', 'method', 'note', 'created_at'],
+    shifts: ['id', 'user_id', 'opened_at', 'closed_at', 'opening_float', 'counted_cash', 'expected_cash', 'difference', 'note'],
     sale_items: ['id', 'sale_id', 'medicine_id', 'batch_id', 'qty', 'price'],
     purchases: ['id', 'supplier_id', 'user_id', 'created_at', 'total'],
     purchase_items: ['id', 'purchase_id', 'medicine_id', 'batch_id', 'qty', 'cost'],
     returns: ['id', 'sale_id', 'user_id', 'created_at', 'total', 'reason'],
     return_items: ['id', 'return_id', 'sale_item_id', 'medicine_id', 'batch_id', 'qty', 'price'],
+    writeoffs: ['id', 'batch_id', 'medicine_id', 'qty', 'cost', 'reason', 'note', 'user_id', 'created_at', 'reversed_at', 'reversed_by'],
   };
   function backupData() {
     const out = { app: 'pharmacare', format: 1, exported_at: new Date().toISOString(), tables: {} };
@@ -729,8 +965,8 @@ function createApp({ db, adminUser, adminPassword }) {
     }
     tx(() => {
       // FK-safe orders: children first on delete, parents first on insert (batches<->purchases cross-reference)
-      const DELETE_ORDER = ['return_items', 'returns', 'sale_items', 'purchase_items', 'sales', 'batches', 'purchases', 'medicines', 'customers', 'suppliers', 'users'];
-      const INSERT_ORDER = ['users', 'suppliers', 'customers', 'medicines', 'purchases', 'batches', 'sales', 'sale_items', 'purchase_items', 'returns', 'return_items'];
+      const DELETE_ORDER = ['return_items', 'returns', 'sale_items', 'purchase_items', 'writeoffs', 'customer_payments', 'sales', 'shifts', 'batches', 'purchases', 'medicines', 'customers', 'suppliers', 'users'];
+      const INSERT_ORDER = ['users', 'suppliers', 'customers', 'medicines', 'purchases', 'batches', 'writeoffs', 'shifts', 'sales', 'customer_payments', 'sale_items', 'purchase_items', 'returns', 'return_items'];
       for (const t of DELETE_ORDER) run('DELETE FROM ' + t);
       for (const t of INSERT_ORDER) {
         const cols = BACKUP_TABLES[t];
@@ -801,28 +1037,47 @@ function createApp({ db, adminUser, adminPassword }) {
       c.status = 201;
       return r;
     }, 'admin'],
+    ['GET', /^\/api\/writeoffs$/, (c) => listWriteoffs(Number(c.url.searchParams.get('limit')) || 20), 'admin'],
+    ['POST', /^\/api\/batches\/(\d+)\/writeoff$/, (c, id) => {
+      const r = writeoffBatch(Number(id), c.body, c.user);
+      c.status = 201;
+      return r;
+    }, 'admin'],
+    ['POST', /^\/api\/writeoffs\/(\d+)\/undo$/, (c, id) => undoWriteoff(Number(id), c.user), 'admin'],
     ['GET', /^\/api\/sales$/, () => listSales()],
     ['GET', /^\/api\/sales\/(\d+)$/, (c, id) => getSale(Number(id))],
     ['POST', /^\/api\/sales$/, (c) => { const r = createSale(c.body, c.user); c.status = 201; return r; }],
     ['POST', /^\/api\/sales\/(\d+)\/returns$/, (c, id) => { const r = createReturn(Number(id), c.body, c.user); c.status = 201; return r; }],
     ['GET', /^\/api\/returns$/, () => listReturns()],
+    ['GET', /^\/api\/shifts\/current$/, (c) => currentShift(c.user)],
+    ['POST', /^\/api\/shifts\/open$/, (c) => { const r = openShift(c.body, c.user); c.status = 201; return r; }],
+    ['POST', /^\/api\/shifts\/(\d+)\/close$/, (c, id) => closeShift(Number(id), c.body, c.user)],
+    ['GET', /^\/api\/shifts$/, (c) => listShifts(Number(c.url.searchParams.get('limit')) || 50), 'admin'],
     ['GET', /^\/api\/customers$/, (c) => {
       const search = c.url.searchParams.get('q');
       let sql = `SELECT cu.*,
           (SELECT COUNT(*) FROM sales s WHERE s.customer_id = cu.id) AS invoices,
           COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.customer_id = cu.id), 0) AS spent,
-          (SELECT MAX(s.created_at) FROM sales s WHERE s.customer_id = cu.id) AS last_visit
+          (SELECT MAX(s.created_at) FROM sales s WHERE s.customer_id = cu.id) AS last_visit,
+          ROUND(
+            COALESCE((SELECT SUM(MAX(s.total - COALESCE(s.paid, s.total), 0)) FROM sales s WHERE s.customer_id = cu.id), 0)
+            - COALESCE((SELECT SUM(r.total) FROM returns r JOIN sales s3 ON s3.id = r.sale_id WHERE s3.customer_id = cu.id), 0)
+            - COALESCE((SELECT SUM(p.amount) FROM customer_payments p WHERE p.customer_id = cu.id), 0)
+          , 2) AS balance
         FROM customers cu`;
       const params = [];
       if (search) { sql += ' WHERE cu.name LIKE ? OR cu.phone LIKE ?'; params.push(`%${search}%`, `%${search}%`); }
       return q(sql + ' ORDER BY cu.name LIMIT 200', ...params);
     }],
+    ['GET', /^\/api\/customers\/(\d+)\/ledger$/, (c, id) => customerLedger(Number(id))],
+    ['POST', /^\/api\/customers\/(\d+)\/payments$/, (c, id) => { const r = recordCustomerPayment(Number(id), c.body, c.user); c.status = 201; return r; }],
     ['POST', /^\/api\/customers$/, (c) => {
       const name = String((c.body || {}).name || '').trim();
       if (!name) throw new HttpError(400, 'اسم العميل مطلوب');
+      if (name.length > 120) throw new HttpError(400, 'اسم العميل أطول من المسموح (120 حرف)');
       try {
-        const r = run('INSERT INTO customers (name, phone, notes) VALUES (?,?,?)', name,
-          String(c.body.phone || '').trim(), String(c.body.notes || '').trim());
+        const r = run('INSERT INTO customers (name, phone, notes, created_at) VALUES (?,?,?,?)', name,
+          String(c.body.phone || '').trim(), String(c.body.notes || '').trim(), localStamp());
         c.status = 201;
         return one('SELECT * FROM customers WHERE id = ?', r.lastInsertRowid);
       } catch (e) {
@@ -855,13 +1110,13 @@ function createApp({ db, adminUser, adminPassword }) {
         (SELECT COUNT(*) FROM purchases p WHERE p.supplier_id = s.id) AS purchases,
         COALESCE((SELECT SUM(p.total) FROM purchases p WHERE p.supplier_id = s.id), 0) AS bought,
         (SELECT COUNT(*) FROM batches b WHERE b.supplier_id = s.id) AS batches
-      FROM suppliers s ORDER BY s.name`)],
+      FROM suppliers s ORDER BY s.name`), 'admin'],
     ['POST', /^\/api\/suppliers$/, (c) => {
       const name = String((c.body || {}).name || '').trim();
       if (!name) throw new HttpError(400, 'اسم المورد مطلوب');
       try {
-        const r = run('INSERT INTO suppliers (name, phone, company, notes) VALUES (?,?,?,?)', name,
-          String(c.body.phone || '').trim(), String(c.body.company || '').trim(), String(c.body.notes || '').trim());
+        const r = run('INSERT INTO suppliers (name, phone, company, notes, created_at) VALUES (?,?,?,?,?)', name,
+          String(c.body.phone || '').trim(), String(c.body.company || '').trim(), String(c.body.notes || '').trim(), localStamp());
         c.status = 201;
         return one('SELECT * FROM suppliers WHERE id = ?', r.lastInsertRowid);
       } catch (e) {
@@ -889,9 +1144,9 @@ function createApp({ db, adminUser, adminPassword }) {
         FROM purchases p WHERE p.supplier_id = ? ORDER BY p.id DESC LIMIT 50`, id);
       s.bought = s.purchases.reduce((t, x) => t + x.total, 0);
       return s;
-    }],
-    ['GET', /^\/api\/purchases$/, () => listPurchases()],
-    ['GET', /^\/api\/purchases\/(\d+)$/, (c, id) => getPurchase(Number(id))],
+    }, 'admin'],
+    ['GET', /^\/api\/purchases$/, () => listPurchases(), 'admin'],
+    ['GET', /^\/api\/purchases\/(\d+)$/, (c, id) => getPurchase(Number(id)), 'admin'],
     ['POST', /^\/api\/purchases$/, (c) => { const r = createPurchase(c.body, c.user); c.status = 201; return r; }, 'admin'],
     ['GET', /^\/api\/reports\/sales$/, (c) => salesReport(c.url.searchParams.get('from'), c.url.searchParams.get('to')), 'admin'],
     ['GET', /^\/api\/backup$/, () => backupData(), 'admin'],
@@ -912,6 +1167,9 @@ function createApp({ db, adminUser, adminPassword }) {
       const target = one('SELECT * FROM users WHERE id = ?', id);
       if (!target) throw new HttpError(404, 'المستخدم غير موجود');
       const b = c.body || {};
+      // Validate everything first: a rejected request must not leave half of it applied.
+      const newPassword = typeof b.password === 'string' ? b.password : '';
+      if (newPassword && newPassword.length < 6) throw new HttpError(400, 'كلمة المرور 6 أحرف على الأقل');
       const nextRole = b.role === undefined ? target.role : b.role;
       const nextActive = b.active === undefined ? target.active : (b.active ? 1 : 0);
       if (!ROLES.includes(nextRole)) throw new HttpError(400, 'الدور غير صحيح');
@@ -921,10 +1179,9 @@ function createApp({ db, adminUser, adminPassword }) {
         if (admins === 0) throw new HttpError(400, 'لازم يفضل مدير واحد نشط على الأقل');
       }
       run('UPDATE users SET role = ?, active = ? WHERE id = ?', nextRole, nextActive, id);
-      if (typeof b.password === 'string' && b.password) {
-        if (b.password.length < 6) throw new HttpError(400, 'كلمة المرور 6 أحرف على الأقل');
+      if (newPassword) {
         const salt = newSalt();
-        run('UPDATE users SET pass_hash = ?, salt = ? WHERE id = ?', hashPassword(b.password, salt), salt, id);
+        run('UPDATE users SET pass_hash = ?, salt = ? WHERE id = ?', hashPassword(newPassword, salt), salt, id);
         for (const [tok, s] of sessions) if (s.user && s.user.id === Number(id)) sessions.delete(tok);
       }
       return one('SELECT id, username, role, active, created_at FROM users WHERE id = ?', id);
@@ -941,7 +1198,13 @@ function createApp({ db, adminUser, adminPassword }) {
   function readBody(req) {
     return new Promise((resolve, reject) => {
       let data = '';
-      req.on('data', (d) => { data += d; if (data.length > 6e6) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } });
+      let tooBig = false;
+      req.on('data', (d) => {
+        if (tooBig) return;
+        data += d;
+        // Answer with a clear 413 instead of resetting the socket: a big Excel import should say "الملف كبير".
+        if (data.length > 6e6) { tooBig = true; data = ''; reject(new HttpError(413, 'الطلب كبير')); req.resume(); }
+      });
       req.on('end', () => {
         if (!data) return resolve(undefined);
         try { resolve(JSON.parse(data)); } catch { reject(new HttpError(400, 'JSON غير صحيح')); }
@@ -957,7 +1220,12 @@ function createApp({ db, adminUser, adminPassword }) {
   }
 
   function serveStatic(url, res) {
-    const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    let rel;
+    try {
+      rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    } catch {
+      throw new HttpError(400, 'مسار غير صالح');
+    }
     const root = path.join(__dirname, 'public');
     const file = path.join(root, rel);
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
@@ -992,6 +1260,12 @@ function createApp({ db, adminUser, adminPassword }) {
       const auth = (req.headers.authorization || '').replace(/^Bearer /, '');
       const user = getSession(auth);
       if (!user) throw new HttpError(401, 'سجّل الدخول أولًا');
+
+      // Revoke the token on the server so a copied token cannot outlive the logout.
+      if (url.pathname === '/api/logout' && req.method === 'POST') {
+        sessions.delete(auth);
+        return send(res, 200, { ok: true });
+      }
 
       if (req.method === 'GET') {
         for (const [re, make] of exportRoutes) {

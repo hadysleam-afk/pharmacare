@@ -1,12 +1,19 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { openDb } = require('../db');
+const { openDb, utcToCairo } = require('../db');
+const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { createApp } = require('../app');
 
 let server, base, token, sellerToken;
-const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+// Dates the app uses: Cairo calendar date (expiry) and Cairo business date (reports, which roll at 02:00).
+const CAIRO_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' });
+const day = (n) => CAIRO_DAY.format(new Date(Date.now() + n * 86400000));
 const today = () => day(0);
+const bizDay = (n) => CAIRO_DAY.format(new Date(Date.now() - 2 * 3600000 + n * 86400000));
 async function call(path, method = 'GET', body, auth = true, tok) {
   const t = tok === undefined ? token : tok;
   const r = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', ...(auth && t ? { Authorization: 'Bearer ' + t } : {}) }, body: body ? JSON.stringify(body) : undefined });
@@ -28,6 +35,8 @@ test('auth is required and wrong password is rejected', async () => {
   assert.equal(r.status, 200);
   assert.equal(r.data.role, 'admin');
   token = r.data.token;
+  // Sales happen inside a cash-drawer shift, so open one for the whole suite.
+  assert.equal((await call('/api/shifts/open', 'POST', { opening_float: 200 })).status, 201);
 });
 
 test('medicine validation and CRUD', async () => {
@@ -78,6 +87,7 @@ test('expired batches inserted directly are never sold and show as alerts', asyn
   const b = 'http://127.0.0.1:' + srv.address().port;
   const tk = (await (await fetch(b + '/api/login', { method: 'POST', body: JSON.stringify({ username: 'a', password: 'b' }) })).json()).token;
   const h = { Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' };
+  await fetch(b + '/api/shifts/open', { method: 'POST', headers: h, body: JSON.stringify({ opening_float: 0 }) });
   db.prepare("INSERT INTO medicines (name, price) VALUES ('Old', 5)").run();
   db.prepare("INSERT INTO batches (medicine_id, batch_no, expiry, qty) VALUES (1, 'EXP', ?, 10)").run(day(-5));
   const r = await fetch(b + '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ items: [{ medicine_id: 1, qty: 1 }] }) });
@@ -85,7 +95,78 @@ test('expired batches inserted directly are never sold and show as alerts', asyn
   const al = await (await fetch(b + '/api/alerts', { headers: h })).json();
   assert.equal(al.expired.length, 1);
   assert.equal(al.lowStock.length, 1);
-  srv.close();
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('write-offs: withdraw expired stock, log it, undo it', async (t) => {
+  const db = openDb(':memory:');
+  const srv = createApp({ db, adminUser: 'a', adminPassword: 'b' });
+  await new Promise((r) => srv.listen(0, r));
+  t.after(() => srv.close());
+  const b = 'http://127.0.0.1:' + srv.address().port;
+  const req = async (p, m = 'GET', body, tok) => {
+    const r = await fetch(b + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  const admin = (await req('/api/login', 'POST', { username: 'a', password: 'b' })).data.token;
+  await req('/api/users', 'POST', { username: 'cashier1', password: 'seller-pass', role: 'seller' }, admin);
+  const seller = (await req('/api/login', 'POST', { username: 'cashier1', password: 'seller-pass' })).data.token;
+
+  db.prepare("INSERT INTO medicines (name, price, min_stock) VALUES ('Old', 5, 0)").run();
+  db.prepare("INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost) VALUES (1, 'EXP', ?, 10, 2)").run(day(-3));
+  db.prepare("INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost) VALUES (1, 'OK', ?, 7, 2)").run(day(200));
+
+  const al = (await req('/api/alerts', 'GET', null, admin)).data;
+  assert.equal(al.expired.length, 1);
+  assert.equal(al.expired[0].qty, 10);
+  assert.equal(al.expired[0].total_stock, 7);
+  assert.equal(al.expired[0].cost, 2);
+  assert.equal((await req('/api/dashboard', 'GET', null, admin)).data.expiredLoss, 20);
+
+  assert.equal((await req('/api/batches/1/writeoff', 'POST', { qty: 0, reason: 'x' }, admin)).status, 400);
+  assert.equal((await req('/api/batches/1/writeoff', 'POST', { qty: 11, reason: 'x' }, admin)).status, 400);
+  assert.equal((await req('/api/batches/1/writeoff', 'POST', { qty: 2 }, admin)).status, 400);
+  assert.equal((await req('/api/batches/999/writeoff', 'POST', { qty: 1, reason: 'x' }, admin)).status, 404);
+  assert.equal((await req('/api/batches/1/writeoff', 'POST', { qty: 1, reason: 'x' }, seller)).status, 403);
+
+  const part = await req('/api/batches/1/writeoff', 'POST', { qty: 4, reason: 'تالف', note: 'علبة مفتوحة' }, admin);
+  assert.equal(part.status, 201);
+  assert.equal(part.data.remaining, 6);
+  assert.equal(part.data.cost, 8);
+  assert.equal((await req('/api/alerts', 'GET', null, admin)).data.expired[0].qty, 6);
+
+  const rest = await req('/api/batches/1/writeoff', 'POST', { qty: 6, reason: 'منتهي الصلاحية' }, admin);
+  assert.equal(rest.status, 201);
+  assert.equal(rest.data.remaining, 0);
+  assert.equal((await req('/api/alerts', 'GET', null, admin)).data.expired.length, 0);
+  assert.equal((await req('/api/dashboard', 'GET', null, admin)).data.expiredLoss, 0);
+  assert.equal(db.prepare('SELECT qty FROM batches WHERE id = 1').get().qty, 0);
+  assert.equal((await req('/api/batches/1/writeoff', 'POST', { qty: 1, reason: 'x' }, admin)).status, 400);
+  // the valid batch is untouched
+  assert.equal(db.prepare("SELECT qty FROM batches WHERE batch_no = 'OK'").get().qty, 7);
+
+  const log = (await req('/api/writeoffs', 'GET', null, admin)).data;
+  assert.equal(log.length, 2);
+  assert.equal(log[0].qty, 6);
+  assert.equal(log[0].batch_no, 'EXP');
+  assert.equal(log[1].reason, 'تالف');
+  assert.equal(log[1].note, 'علبة مفتوحة');
+  assert.equal(log[1].username, 'a');
+  assert.equal((await req('/api/writeoffs', 'GET', null, seller)).status, 403);
+  assert.equal((await req('/api/writeoffs', 'GET', null, null)).status, 401);
+
+  // write-offs travel with the backup
+  const backup = (await req('/api/backup', 'GET', null, admin)).data;
+  assert.equal(backup.tables.writeoffs.length, 2);
+  assert.equal(backup.tables.writeoffs[0].reason, 'تالف');
+  assert.equal(backup.tables.writeoffs[1].reason, 'منتهي الصلاحية');
+
+  // undo puts the stock back, re-opens the alert and cannot run twice
+  assert.equal((await req(`/api/writeoffs/${log[0].id}/undo`, 'POST', {}, admin)).status, 200);
+  assert.equal(db.prepare('SELECT qty FROM batches WHERE id = 1').get().qty, 6);
+  assert.equal((await req(`/api/alerts`, 'GET', null, admin)).data.expired[0].qty, 6);
+  assert.equal((await req(`/api/writeoffs/${log[0].id}/undo`, 'POST', {}, admin)).status, 400);
+  assert.equal((await req('/api/writeoffs', 'GET', null, admin)).data[0].reversed_at !== null, true);
 });
 
 test('dashboard, alerts, sales list and static page', async () => {
@@ -105,7 +186,7 @@ test('dashboard, alerts, sales list and static page', async () => {
 test('dashboard returns a 7-day series and stock status', async () => {
   const d = (await call('/api/dashboard')).data;
   assert.equal(d.daily.length, 7);
-  assert.equal(d.daily[6].date, today());
+  assert.equal(d.daily[6].date, bizDay(0));
   assert.ok(d.daily[6].total >= 50);
   assert.equal(typeof d.stockStatus.ok, 'number');
 });
@@ -258,6 +339,7 @@ test('expired-batch return path does not restock (fresh app)', async () => {
   const tk = (await (await fetch(b + '/api/login', { method: 'POST', body: JSON.stringify({ username: 'a', password: 'b' }) })).json()).token;
   const h = { Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' };
   const post = (p, body) => fetch(b + p, { method: 'POST', headers: h, body: JSON.stringify(body) });
+  assert.equal((await post('/api/shifts/open', { opening_float: 0 })).status, 201);
   db.prepare("INSERT INTO medicines (name, price) VALUES ('SoonExp', 10)").run();
   db.prepare('INSERT INTO batches (medicine_id, batch_no, expiry, qty) VALUES (1, ?, ?, 5)').run('SE-1', day(5));
   const sale = await (await post('/api/sales', { items: [{ medicine_id: 1, qty: 2 }] })).json();
@@ -270,13 +352,13 @@ test('expired-batch return path does not restock (fresh app)', async () => {
   assert.equal(saleAfter.refunded, 20);
   // ...but expired stock is not put back on the shelf
   assert.equal(db.prepare('SELECT qty FROM batches WHERE batch_no = ?').get('SE-1').qty, 3);
-  srv.close();
+  srv.closeAllConnections?.(); srv.close();
 });
 
 /* ---------- v2: reports & export ---------- */
 
 test('sales report: totals, daily series, top sellers, categories', async () => {
-  const from = day(-6), to = today();
+  const from = bizDay(-6), to = bizDay(0);
   const r = await call(`/api/reports/sales?from=${from}&to=${to}`);
   assert.equal(r.status, 200);
   const d = r.data;
@@ -304,7 +386,7 @@ test('CSV exports: Arabic headers with BOM, sales range filter', async () => {
   const invText = new TextDecoder().decode(invBytes);
   assert.match(invText, /الصنف/);
   assert.match(invText, /RetMed/);
-  const sales = await fetch(base + `/api/export/sales.csv?from=${day(-6)}&to=${today()}`, { headers: h });
+  const sales = await fetch(base + `/api/export/sales.csv?from=${bizDay(-6)}&to=${bizDay(0)}`, { headers: h });
   const salesText = await sales.text();
   assert.match(salesText, /رقم الفاتورة/);
   assert.match(salesText, /أحمد علي/);
@@ -461,4 +543,327 @@ test('login is rate-limited after repeated failures', async () => {
     if (last.status === 429) break;
   }
   assert.equal(last.status, 429);
+});
+
+/* ---------- audit hardening ---------- */
+
+async function freshApp() {
+  const db = openDb(':memory:');
+  const srv = createApp({ db, adminUser: 'admin', adminPassword: 'pw' });
+  await new Promise((r) => srv.listen(0, r));
+  const b = 'http://127.0.0.1:' + srv.address().port;
+  const login = async (u = 'admin', p = 'pw') => (await (await fetch(b + '/api/login', { method: 'POST', body: JSON.stringify({ username: u, password: p }) })).json()).token;
+  const tk = await login();
+  await fetch(b + '/api/shifts/open', { method: 'POST', headers: { Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' }, body: JSON.stringify({ opening_float: 0 }) });
+  const rq = async (p, method = 'GET', body, tok = tk) => {
+    const r = await fetch(b + p, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  return { db, srv, b, tk, rq, login };
+}
+
+test('report profit does not count the cost of returned stock', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'ProfitMed', price: 100 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 10, expiry: day(90), batch_no: 'P-1', cost: 60 });
+  const s = await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }] });
+  const range = `/api/reports/sales?from=${bizDay(-1)}&to=${bizDay(0)}`;
+  assert.equal((await rq(range)).data.profit, 80); // 200 sold - 120 cost
+  await rq(`/api/sales/${s.data.id}/returns`, 'POST', { items: [{ sale_item_id: s.data.items[0].id, qty: 1 }] });
+  const r = (await rq(range)).data;
+  assert.equal(r.net, 100);
+  assert.equal(r.profit, 40); // 200 - 100 refund - 120 cost + 60 cost of the restocked unit
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('a rejected user update leaves the account untouched', async () => {
+  const { srv, rq } = await freshApp();
+  const u = (await rq('/api/users', 'POST', { username: 'sell', password: 'seller-pw', role: 'seller' })).data;
+  const bad = await rq('/api/users/' + u.id, 'PUT', { role: 'admin', password: '123' });
+  assert.equal(bad.status, 400);
+  assert.equal((await rq('/api/users')).data.find((x) => x.id === u.id).role, 'seller');
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('logout revokes the token on the server', async () => {
+  const { srv, rq } = await freshApp();
+  assert.equal((await rq('/api/medicines')).status, 200);
+  assert.equal((await rq('/api/logout', 'POST', {})).status, 200);
+  assert.equal((await rq('/api/medicines')).status, 401);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('CSV export neutralises formula cells', async () => {
+  const { srv, rq, b, tk } = await freshApp();
+  await rq('/api/medicines', 'POST', { name: '=1+1', price: 5 });
+  const csv = await (await fetch(b + '/api/export/inventory.csv', { headers: { Authorization: 'Bearer ' + tk } })).text();
+  assert.ok(csv.includes('"\'=1+1"'), csv.slice(0, 160));
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('spoofed X-Forwarded-For does not dodge the login throttle', async () => {
+  const { srv, b } = await freshApp();
+  let last;
+  for (let i = 0; i < 15; i++) {
+    const r = await fetch(b + '/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.0.0.' + i },
+      body: JSON.stringify({ username: 'admin', password: 'bad-' + i }),
+    });
+    last = r.status;
+    if (last === 429) break;
+  }
+  assert.equal(last, 429);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('a malformed URL path is a 400, not a 500', async () => {
+  const { srv, b } = await freshApp();
+  const status = await new Promise((resolve, reject) => {
+    require('node:http').get(b + '/%ZZ', (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+  });
+  assert.equal(status, 400);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('free-text fields are length-capped', async () => {
+  const { srv, rq } = await freshApp();
+  assert.equal((await rq('/api/medicines', 'POST', { name: 'x'.repeat(200), price: 5 })).status, 400);
+  assert.equal((await rq('/api/customers', 'POST', { name: 'y'.repeat(200) })).status, 400);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+/* ---------- v3: Cairo time, discounts, payment methods, shifts ---------- */
+
+test('the business day rolls at 02:00, not midnight', async () => {
+  const { db, srv, rq } = await freshApp();
+  db.prepare("INSERT INTO medicines (name, price) VALUES ('BizMed', 10)").run();
+  db.prepare("INSERT INTO batches (medicine_id, batch_no, expiry, qty) VALUES (1,'B1',?,5)").run(day(60));
+  const ins = db.prepare('INSERT INTO sales (created_at, total, payment_method) VALUES (?,?,?)');
+  ins.run(`${day(0)} 01:30:00`, 10, 'cash');
+  ins.run(`${day(0)} 02:30:00`, 20, 'cash');
+  assert.equal((await rq(`/api/reports/sales?from=${day(-1)}&to=${day(-1)}`)).data.revenue, 10);
+  assert.equal((await rq(`/api/reports/sales?from=${day(0)}&to=${day(0)}`)).data.revenue, 20);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('new rows are stamped in Cairo local time', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'TzMed', price: 5 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 3, expiry: day(30) });
+  const s = (await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }] })).data;
+  assert.ok(s.created_at.startsWith(day(0)), `created_at ${s.created_at} should be Cairo date ${day(0)}`);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('invoice discount: total, validation, and a prorated refund', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'DiscMed', price: 50 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 10, expiry: day(60), cost: 20, batch_no: 'D-1' });
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }], discount: -5 })).status, 400);
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }], discount: 500 })).status, 400);
+  const s = await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }], discount: 20, payment_method: 'card' });
+  assert.equal(s.status, 201);
+  assert.equal(s.data.discount, 20);
+  assert.equal(s.data.total, 80);
+  assert.equal(s.data.payment_method, 'card');
+  const r = await rq(`/api/sales/${s.data.id}/returns`, 'POST', { items: [{ sale_item_id: s.data.items[0].id, qty: 1 }] });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.total, 40); // 50 shelf price less the 20% the invoice actually discounted
+  const rep = (await rq(`/api/reports/sales?from=${bizDay(0)}&to=${bizDay(0)}`)).data;
+  assert.equal(rep.discounts, 20);
+  assert.equal(rep.payments.find((p) => p.payment_method === 'card').total, 80);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('payment method is validated and defaults to cash', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'PayMed', price: 10 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 5, expiry: day(60) });
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }], payment_method: 'crypto' })).status, 400);
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }] })).data.payment_method, 'cash');
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('shifts: one open per cashier, drawer maths, and close with difference', async () => {
+  const { srv, rq, login } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'ShiftMed', price: 100 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 20, expiry: day(60) });
+  assert.equal((await rq('/api/shifts/open', 'POST', { opening_float: 100 })).status, 409);
+  const cur = (await rq('/api/shifts/current')).data;
+  assert.ok(cur.open, 'a shift should be open');
+  await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }], payment_method: 'cash' });
+  await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }], payment_method: 'card' });
+  const after = (await rq('/api/shifts/current')).data;
+  assert.equal(after.totals.cashSales, 200);
+  assert.equal(after.totals.sales, 300);
+  assert.equal(after.totals.expected, 200);
+  const closed = await rq(`/api/shifts/${after.open.id}/close`, 'POST', { counted_cash: 190, note: 'نقص 10' });
+  assert.equal(closed.status, 200);
+  assert.equal(closed.data.expected_cash, 200);
+  assert.equal(closed.data.counted_cash, 190);
+  assert.equal(closed.data.difference, -10);
+  assert.equal((await rq('/api/shifts/current')).data.open, null);
+  await rq('/api/users', 'POST', { username: 'shiftSeller', password: 'seller-pw', role: 'seller' });
+  const stk = await login('shiftSeller', 'seller-pw');
+  const reopened = await rq('/api/shifts/open', 'POST', { opening_float: 0 }); // the admin's next shift
+  assert.equal(reopened.status, 201);
+  assert.equal((await rq(`/api/shifts/${reopened.data.open.id}/close`, 'POST', { counted_cash: 1 }, stk)).status, 403);
+  assert.equal((await rq('/api/shifts', 'GET', null, stk)).status, 403);
+  assert.equal((await rq('/api/shifts')).data.length, 2); // the closed one plus the reopened one
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('a sale needs an open shift, and the seller opens their own', async () => {
+  const { srv, rq, login } = await freshApp();
+  await rq('/api/users', 'POST', { username: 'cash1', password: 'seller-pw', role: 'seller' });
+  const m = (await rq('/api/medicines', 'POST', { name: 'NoShiftMed', price: 10 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 5, expiry: day(60) });
+  const stk = await login('cash1', 'seller-pw');
+  const blocked = await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }] }, stk);
+  assert.equal(blocked.status, 400);
+  assert.match(blocked.data.error, /وردية/);
+  assert.equal((await rq('/api/shifts/open', 'POST', { opening_float: 50 }, stk)).status, 201);
+  const ok = await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }] }, stk);
+  assert.equal(ok.status, 201);
+  assert.ok(ok.data.shift_id, 'the sale is tied to the cashier shift');
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('dashboard shows stock value at cost and at selling price', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'ValMed', price: 100 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 4, expiry: day(60), cost: 60 });
+  const d = (await rq('/api/dashboard')).data;
+  assert.equal(d.stockValue, 400);
+  assert.equal(d.stockValueCost, 240);
+  assert.equal(d.dayStartHour, 2);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('sellers cannot see supplier costs or purchase invoices', async () => {
+  const { srv, rq, login } = await freshApp();
+  await rq('/api/users', 'POST', { username: 'nosee', password: 'seller-pw', role: 'seller' });
+  const stk = await login('nosee', 'seller-pw');
+  assert.equal((await rq('/api/suppliers', 'GET', null, stk)).status, 403);
+  assert.equal((await rq('/api/purchases', 'GET', null, stk)).status, 403);
+  assert.equal((await rq('/api/purchases/1', 'GET', null, stk)).status, 403);
+  assert.equal((await rq('/api/suppliers')).status, 200);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+/* ---------- v4: paid / change / customer account ---------- */
+
+test('change is returned for overpayment, and only in cash', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'ChangeMed', price: 40 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 10, expiry: day(60) });
+  const s = await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 2 }], paid: 100, payment_method: 'cash' });
+  assert.equal(s.status, 201);
+  assert.equal(s.data.total, 80);
+  assert.equal(s.data.paid, 100);
+  assert.equal(s.data.change_due, 20);
+  assert.equal(s.data.due, 0);
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }], paid: 100, payment_method: 'card' })).status, 400);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('a sale on account needs a customer and lands in their ledger', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'DebtMed', price: 100 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 10, expiry: day(60) });
+  assert.equal((await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }], paid: 40 })).status, 400);
+  const s = await rq('/api/sales', 'POST', { customer: 'عميل آجل', items: [{ medicine_id: m.id, qty: 2 }], paid: 50 });
+  assert.equal(s.status, 201);
+  assert.equal(s.data.total, 200);
+  assert.equal(s.data.due, 150);
+  const cust = (await rq('/api/customers?q=' + encodeURIComponent('عميل آجل'))).data[0];
+  assert.equal(cust.balance, 150);
+  let led = (await rq(`/api/customers/${cust.id}/ledger`)).data;
+  assert.equal(led.totals.balance, 150);
+  assert.equal(led.movements.length, 1);
+  assert.equal(led.movements[0].debit, 200);
+  assert.equal(led.movements[0].credit, 50);
+  // settle part of it
+  const pay = await rq(`/api/customers/${cust.id}/payments`, 'POST', { amount: 100, method: 'cash', note: 'دفعة' });
+  assert.equal(pay.status, 201);
+  assert.equal(pay.data.balance, 50);
+  led = (await rq(`/api/customers/${cust.id}/ledger`)).data;
+  assert.equal(led.movements.length, 2);
+  assert.equal(led.movements[1].kind, 'payment');
+  assert.equal(led.movements[1].balance, 50);
+  assert.equal((await rq(`/api/customers/${cust.id}/payments`, 'POST', { amount: 0 })).status, 400);
+  assert.equal((await rq('/api/customers/9999/ledger')).status, 404);
+  // a refund credits the account back
+  const r = await rq(`/api/sales/${s.data.id}/returns`, 'POST', { items: [{ sale_item_id: s.data.items[0].id, qty: 1 }] });
+  assert.equal(r.status, 201);
+  led = (await rq(`/api/customers/${cust.id}/ledger`)).data;
+  assert.equal(led.totals.balance, 50 - 100); // refund of the second unit (100) is a credit
+  srv.closeAllConnections?.(); srv.close();
+});
+
+test('the drawer counts money taken, not invoice totals', async () => {
+  const { srv, rq } = await freshApp();
+  const m = (await rq('/api/medicines', 'POST', { name: 'DrawerMed', price: 100 })).data;
+  await rq(`/api/medicines/${m.id}/batches`, 'POST', { qty: 10, expiry: day(60) });
+  await rq('/api/sales', 'POST', { items: [{ medicine_id: m.id, qty: 1 }], paid: 150 }); // 100 taken, 50 change
+  await rq('/api/sales', 'POST', { customer: 'آجل درج', items: [{ medicine_id: m.id, qty: 1 }], paid: 30 }); // 30 in, 70 owed
+  const cur = (await rq('/api/shifts/current')).data;
+  assert.equal(cur.totals.sales, 200);
+  assert.equal(cur.totals.cashSales, 130);
+  assert.equal(cur.totals.due, 70);
+  assert.equal(cur.totals.expected, 130);
+  // a cash collection from the customer's account also goes in the drawer
+  const cust = (await rq('/api/customers?q=' + encodeURIComponent('آجل درج'))).data[0];
+  await rq(`/api/customers/${cust.id}/payments`, 'POST', { amount: 70, method: 'cash' });
+  assert.equal((await rq('/api/shifts/current')).data.totals.expected, 200);
+  srv.closeAllConnections?.(); srv.close();
+});
+
+/* ---------- v5: one-off Cairo time migration ---------- */
+
+test('UTC to Cairo conversion follows Egypt rules, not a flat offset', () => {
+  assert.equal(utcToCairo('2026-12-05 20:30:00'), '2026-12-05 22:30:00'); // winter, +2
+  assert.equal(utcToCairo('2026-07-15 21:30:00'), '2026-07-16 00:30:00'); // summer, +3 and a new day
+  assert.equal(utcToCairo('2026-04-24 22:30:00'), '2026-04-25 01:30:00'); // DST switches on
+  assert.equal(utcToCairo('not a date'), null);
+  assert.equal(utcToCairo('2027-01-01'), null); // an expiry date stays a date
+});
+
+test('a legacy database is converted once, with a backup, and never shifted twice', () => {
+  const file = path.join(os.tmpdir(), `pc-tz-${process.pid}-${Date.now()}.db`);
+  let db = openDb(file);
+  db.prepare("DELETE FROM settings WHERE key = 'tz_mode'").run();
+  // Rows exactly as the pre-v3 code left them: SQLite's UTC datetime('now').
+  db.prepare("INSERT INTO users (username, pass_hash, salt, role, created_at) VALUES ('old', 'x', 'y', 'admin', '2026-07-15 21:30:00')").run();
+  db.prepare("INSERT INTO medicines (name, price) VALUES ('Old Med', 10)").run();
+  db.prepare("INSERT INTO batches (medicine_id, batch_no, expiry, qty, cost, received_at) VALUES (1, 'B1', '2027-01-01', 10, 5, '2026-12-01 09:00:00')").run();
+  db.prepare("INSERT INTO sales (created_at, total) VALUES ('2026-12-05 20:30:00', 50)").run();
+  db.prepare("INSERT INTO shifts (user_id, opened_at, closed_at) VALUES (1, '2026-12-05 08:00:00', '2026-12-05 20:00:00')").run();
+  db.close();
+
+  db = openDb(file);
+  assert.equal(db.prepare('SELECT created_at FROM sales').get().created_at, '2026-12-05 22:30:00');
+  assert.equal(db.prepare('SELECT created_at FROM users').get().created_at, '2026-07-16 00:30:00');
+  assert.equal(db.prepare('SELECT received_at FROM batches').get().received_at, '2026-12-01 11:00:00');
+  const shift = db.prepare('SELECT opened_at, closed_at FROM shifts').get();
+  assert.deepEqual([shift.opened_at, shift.closed_at], ['2026-12-05 10:00:00', '2026-12-05 22:00:00']);
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'tz_mode'").get().value, 'cairo');
+  db.close();
+
+  const backups = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(path.basename(file) + '.pre-cairo-'));
+  assert.equal(backups.length, 1);
+  // The backup is the untouched original, so the migration can be undone by hand.
+  const raw = new DatabaseSync(path.join(os.tmpdir(), backups[0]));
+  assert.equal(raw.prepare('SELECT created_at FROM sales').get().created_at, '2026-12-05 20:30:00');
+  raw.close();
+
+  db = openDb(file); // second open must not shift again
+  assert.equal(db.prepare('SELECT created_at FROM sales').get().created_at, '2026-12-05 22:30:00');
+  db.close();
+  for (const f of fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(path.basename(file)))) fs.unlinkSync(path.join(os.tmpdir(), f));
+});
+
+test('a fresh database is marked as Cairo time and left untouched', () => {
+  const db = openDb(':memory:');
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'tz_mode'").get().value, 'cairo');
 });

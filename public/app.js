@@ -30,6 +30,8 @@ const ICONS = {
   shield: '<path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/>',
   rotate: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/>',
+  lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  percent: '<path d="M19 5L5 19"/><circle cx="7.5" cy="7.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/>',
 };
 const icon = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ''}</svg>`;
 const hydrateIcons = (root = document) => root.querySelectorAll('[data-icon]').forEach((e) => { if (!e.firstChild) e.innerHTML = icon(e.dataset.icon); });
@@ -42,7 +44,14 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const money = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const egp = (n) => `${money(n)} <small>ج.م</small>`;
 const dayName = (iso) => new Date(iso + 'T12:00:00Z').toLocaleDateString('ar-EG', { weekday: 'short', timeZone: 'UTC' });
-const daysLeft = (iso) => Math.round((new Date(iso + 'T00:00:00Z') - new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
+// Everything in the UI is Cairo time; the pharmacy business day rolls at 02:00.
+const CAIRO_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' });
+const cairoToday = () => CAIRO_DATE.format(new Date());
+const bizToday = () => CAIRO_DATE.format(new Date(Date.now() - 2 * 3600000));
+const bizDay = (offset) => CAIRO_DATE.format(new Date(Date.now() - 2 * 3600000 + offset * 86400000));
+const cairoHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
+const PAY_LABELS = { cash: 'كاش', card: 'فيزا', instapay: 'إنستاباي' };
+const daysLeft = (iso) => Math.round((new Date(iso + 'T00:00:00Z') - new Date(cairoToday() + 'T00:00:00Z')) / 86400000);
 
 let toastTimer;
 function toast(msg, err) {
@@ -72,7 +81,9 @@ async function download(path, fallbackName) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 function logout() {
+  const dying = token;
   token = null; sessionStorage.removeItem('token'); sessionStorage.removeItem('username'); sessionStorage.removeItem('role');
+  if (dying) fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + dying } }).catch(() => {});
   $('#app').classList.add('hidden'); $('#login').classList.remove('hidden');
 }
 
@@ -159,17 +170,19 @@ async function dashboard() {
   const seg = (n, color) => { const len = (n / tot) * C; const s = `<circle cx="70" cy="70" r="52" fill="none" stroke="${color}" stroke-width="20" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-off}" transform="rotate(-90 70 70)"/>`; off += len; return s; };
   const topMax = Math.max(1, ...d.top.map((t) => t.qty));
   const need = d.expiredCount + d.lowStockCount + d.nearExpiryCount;
-  const greet = new Date().getUTCHours() + 2 < 12 ? 'صباح الخير' : 'مساء الخير';
+  const greet = cairoHour() < 12 ? 'صباح الخير' : 'مساء الخير';
   $('#dashboard').innerHTML = `
     <div class="hero">
       <div>
         <h2>${greet}، مبيعات اليوم</h2>
         <div class="big"><span data-count="${d.todaySales}" data-dec="2">0</span><small>ج.م</small></div>
         <p>${d.todayInvoices} فاتورة اليوم · مبيعات الشهر ${money(d.monthSales)} ج.م</p>
+        <p class="muted small">اليوم المحاسبي بيبدأ ${d.dayStartHour === 2 ? '٢:٠٠ ص' : d.dayStartHour + ':00'} · كل الأوقات بتوقيت القاهرة</p>
         <div class="cta"><button class="btn light" data-go="pos">${icon('cart')} بيع جديد</button><button class="btn ghost" data-go="${isAdmin() ? 'inventory' : 'sales'}">${icon('box')} ${isAdmin() ? 'إدارة المخزون' : 'الفواتير'}</button></div>
       </div>
       <div class="hero-side">
-        <div class="mini"><div class="l">قيمة المخزون الصالح</div><div class="v">${money(d.stockValue)}</div></div>
+        <div class="mini wide"><div class="l">قيمة المخزون الصالح</div><div class="v">${money(d.stockValue)}</div><div class="s">بسعر التكلفة ${money(d.stockValueCost)} ج.م</div></div>
+        <div class="mini"><div class="l">مستحق على العملاء</div><div class="v">${money(d.receivables)}</div></div>
         <div class="mini"><div class="l">عدد الأصناف</div><div class="v">${d.medicines}</div></div>
         <div class="mini warn"><div class="l">قاربت على النفاد</div><div class="v">${d.lowStockCount}</div></div>
         <div class="mini ${d.expiredCount ? 'bad' : ''}"><div class="l">دفعات منتهية</div><div class="v">${d.expiredCount}</div></div>
@@ -203,10 +216,28 @@ async function pos() {
   el.innerHTML = `<div class="pos">
     <div><div class="toolbar"><div class="search">${icon('search')}<input id="posSearch" placeholder="امسح الباركود أو ابحث بالاسم (Enter للإضافة)" autocomplete="off" inputmode="search"></div><span class="muted small">اضغط <span class="kbd">/</span></span></div>
       <div class="products" id="posList"></div></div>
-    <div class="card cart"><h2>${icon('receipt')} الفاتورة <span class="cart-count" id="cartCount">0</span></h2><div id="cart"></div>
-      <label class="field">العميل (اختياري)<input id="customer" list="custList" placeholder="اسم موجود أو جديد" autocomplete="off"></label>
+    <div class="card cart"><h2>${icon('receipt')} الفاتورة <span class="cart-count" id="cartCount">0</span></h2>
+      <div class="shift-bar" id="shiftBar"></div>
+      <div id="cart"></div>
+      <label class="field">العميل <input id="customer" list="custList" placeholder="اسم موجود أو جديد (مطلوب للبيع الآجل)" autocomplete="off"></label>
       <datalist id="custList">${custs.map((c) => `<option value="${esc(c.name)}">`).join('')}</datalist>
-      <div class="cart-total"><span>الإجمالي</span><span id="cartTotal"></span></div>
+      <div class="pay-box">
+        <div class="totals">
+          <div class="tline"><span>الإجمالي</span><span id="cartSubtotal">0.00 ج.م</span></div>
+          <div class="tline disc hidden" id="discRow"><span>الخصم</span><span id="discVal">0.00 ج.م</span></div>
+          <div class="tline big"><span>المطلوب</span><span id="cartTotal">0.00 ج.م</span></div>
+        </div>
+        <div class="pay-row">
+          <label class="field tight">خصم (ج.م)<input id="discount" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
+          <div class="field tight"><span class="lbl">طريقة الدفع</span><div class="pay-methods" id="payMethods">
+            <button type="button" class="pay active" data-pay="cash">كاش</button>
+            <button type="button" class="pay" data-pay="card">فيزا</button>
+            <button type="button" class="pay" data-pay="instapay">إنستاباي</button></div></div>
+        </div>
+        <label class="field tight">المدفوع<input id="paid" type="number" min="0" step="0.01" inputmode="decimal" placeholder="المبلغ اللي اتدفع"></label>
+        <div class="quick" id="paidQuick"><button type="button" data-amt="exact">بالظبط</button><button type="button" data-amt="50">50</button><button type="button" data-amt="100">100</button><button type="button" data-amt="200">200</button><button type="button" data-amt="500">500</button></div>
+        <div class="pay-result" id="payResult"></div>
+      </div>
       <button class="btn primary block" id="checkout">${icon('check')} إتمام البيع</button>
       <button class="btn block" id="clearCart" style="margin-top:8px">تفريغ الفاتورة</button></div></div>`;
   // Barcode cache: a scanner's Enter hits memory first, network second. Rebuilt per visit.
@@ -268,6 +299,49 @@ async function pos() {
     } catch (err) { toast(err.message, true); }
     input.focus();
   };
+  let payMethod = 'cash', paidTouched = false, shift = null;
+  const money2 = (n) => money(n) + ' ج.م';
+  const subtotal = () => Math.round(cart.reduce((s, c) => s + c.price * c.qty, 0) * 100) / 100;
+  const discountVal = () => {
+    const v = Number($('#discount').value || 0);
+    return Number.isFinite(v) && v > 0 ? Math.min(v, subtotal()) : 0;
+  };
+  const netTotal = () => Math.round((subtotal() - discountVal()) * 100) / 100;
+  const drawPay = () => {
+    const sub = subtotal(), disc = discountVal(), net = netTotal();
+    $('#cartSubtotal').textContent = money2(sub);
+    $('#discRow').classList.toggle('hidden', !disc);
+    $('#discVal').textContent = '− ' + money2(disc);
+    $('#cartTotal').textContent = money2(net);
+    if (!paidTouched) $('#paid').value = net ? String(net) : '';
+    const paid = Number($('#paid').value || 0);
+    const box = $('#payResult');
+    if (!cart.length) { box.innerHTML = ''; box.className = 'pay-result'; return; }
+    if (paid > net) { box.className = 'pay-result change'; box.innerHTML = `<span>${icon('check')} الباقي للعميل</span><b>${money2(paid - net)}</b>`; }
+    else if (paid < net) {
+      const needName = !$('#customer').value.trim();
+      box.className = 'pay-result due';
+      box.innerHTML = `<span>${icon('wallet')} متبقي على العميل</span><b>${money2(net - paid)}</b>${needName ? '<div class="hint-line">اكتب اسم العميل عشان المبلغ يتسجل على حسابه</div>' : ''}`;
+    } else { box.className = 'pay-result ok'; box.innerHTML = `<span>${icon('check')} مدفوع بالكامل</span><b>${money2(net)}</b>`; }
+  };
+  const drawShift = async () => {
+    try {
+      const cur = await api('/shifts/current');
+      shift = cur.open;
+      const bar = $('#shiftBar');
+      if (!shift) {
+        bar.className = 'shift-bar closed';
+        bar.innerHTML = `<span>${icon('lock')} مفيش وردية مفتوحة</span><button type="button" class="btn sm primary" id="openShift">فتح وردية</button>`;
+        $('#openShift').onclick = () => openShiftDialog(async () => { await drawShift(); });
+      } else {
+        bar.className = 'shift-bar open';
+        bar.innerHTML = `<span>${icon('clock')} وردية مفتوحة من ${esc(shift.opened_at.slice(11, 16))} · بداية ${money2(shift.opening_float)} · كاش ${money2(cur.totals.cashSales)}</span><button type="button" class="btn sm" id="closeShift">إغلاق الوردية</button>`;
+        $('#closeShift').onclick = () => closeShiftDialog(cur, async () => { await drawShift(); });
+      }
+      hydrateIcons(bar);
+      $('#checkout').disabled = !cart.length || !shift;
+    } catch { /* the bar stays empty if the call fails */ }
+  };
   const drawCart = () => {
     saveCart();
     $('#cartCount').textContent = cart.reduce((s, c) => s + c.qty, 0);
@@ -275,9 +349,26 @@ async function pos() {
       <div class="qty"><button data-dec="${i}" aria-label="أنقص">−</button><span>${c.qty}</span><button data-inc="${i}" aria-label="زوّد">+</button></div>
       <button class="x" data-del="${i}" aria-label="حذف">${icon('x')}</button></div>`).join('')
       : empty('cart', 'الفاتورة فاضية', 'امسح باركود أو اضغط على أي دواء لإضافته');
-    $('#cartTotal').innerHTML = egp(cart.reduce((s, c) => s + c.price * c.qty, 0));
-    $('#checkout').disabled = !cart.length; $('#clearCart').classList.toggle('hidden', !cart.length);
+    drawPay();
+    $('#checkout').disabled = !cart.length || !shift;
+    $('#clearCart').classList.toggle('hidden', !cart.length);
     hydrateIcons($('#cart'));
+  };
+  $('#discount').oninput = drawPay;
+  $('#paid').oninput = () => { paidTouched = true; drawPay(); };
+  $('#customer').oninput = drawPay;
+  $('#payMethods').onclick = (e) => {
+    const b = e.target.closest('[data-pay]'); if (!b) return;
+    payMethod = b.dataset.pay;
+    document.querySelectorAll('#payMethods .pay').forEach((x) => x.classList.toggle('active', x === b));
+    if (payMethod !== 'cash') { paidTouched = true; $('#paid').value = String(netTotal()); }
+    drawPay();
+  };
+  $('#paidQuick').onclick = (e) => {
+    const b = e.target.closest('[data-amt]'); if (!b) return;
+    paidTouched = true;
+    $('#paid').value = b.dataset.amt === 'exact' ? String(netTotal()) : b.dataset.amt;
+    drawPay();
   };
   $('#posList').onclick = (e) => { const b = e.target.closest('[data-add]'); if (!b) return; const m = lastResults.find((x) => x.id === Number(b.dataset.add)); if (m) add(m); };
   $('#cart').onclick = (e) => {
@@ -287,25 +378,88 @@ async function pos() {
     if (d.del !== undefined) cart.splice(+d.del, 1);
     drawCart();
   };
-  $('#clearCart').onclick = () => { cart = []; drawCart(); };
+  $('#clearCart').onclick = () => { cart = []; paidTouched = false; $('#discount').value = ''; $('#paid').value = ''; drawCart(); };
   $('#checkout').onclick = async (e) => {
     e.target.disabled = true;
     try {
-      const s = await api('/sales', 'POST', { customer: $('#customer').value, items: cart.map((c) => ({ medicine_id: c.id, qty: c.qty })) });
-      cart = []; saveCart(); refreshBadge(); receipt(s); pos();
+      const body = {
+        customer: $('#customer').value,
+        items: cart.map((c) => ({ medicine_id: c.id, qty: c.qty })),
+        discount: discountVal(),
+        payment_method: payMethod,
+        paid: $('#paid').value === '' ? undefined : Number($('#paid').value),
+      };
+      const s = await api('/sales', 'POST', body);
+      cart = []; saveCart(); paidTouched = false;
+      $('#discount').value = ''; $('#paid').value = ''; $('#customer').value = ''; payMethod = 'cash';
+      document.querySelectorAll('#payMethods .pay').forEach((x) => x.classList.toggle('active', x.dataset.pay === 'cash'));
+      refreshBadge(); receipt(s); pos();
     } catch (err) { toast(err.message, true); e.target.disabled = false; }
   };
   drawCart();
   hint();
   doSearch().catch((e) => toast(e.message, true));
+  drawShift();
   setTimeout(() => $('#posSearch').focus(), 50);
+}
+function openShiftDialog(reload) {
+  dialog('فتح وردية', `<p class="muted" style="margin-top:0">عدّ النقدية اللي في الدرج قبل أول بيع، وسجّلها كرصيد بداية.</p>
+    <label class="field">رصيد بداية الوردية (ج.م) *<input name="opening_float" type="number" min="0" step="0.01" inputmode="decimal" value="0" required></label>`,
+  async (f) => { await api('/shifts/open', 'POST', { opening_float: Number(f.opening_float || 0) }); toast('تم فتح الوردية. بالتوفيق'); await reload(); }, 'فتح الوردية');
+}
+function closeShiftDialog(cur, reload) {
+  const t = cur.totals;
+  const d = $('#dlg');
+  d.innerHTML = `<form method="dialog"><div class="dlg-head"><h2>${icon('lock')} إغلاق الوردية</h2><button type="button" class="x" id="cancelX">${icon('x')}</button></div>
+    <div class="dlg-body">
+      <div class="close-sum">
+        <div><span>رصيد البداية</span><b>${money(cur.open.opening_float)} ج.م</b></div>
+        <div><span>مبيعات كاش</span><b>${money(t.cashSales)} ج.م</b></div>
+        <div><span>تحصيل من العملاء</span><b>${money(t.collections)} ج.م</b></div>
+        <div><span>مرتجعات كاش</span><b>− ${money(t.cashRefunds)} ج.م</b></div>
+        <div class="exp"><span>المتوقع في الدرج</span><b>${money(t.expected)} ج.م</b></div>
+      </div>
+      <label class="field">النقدية المعدودة فعليًا (ج.م) *<input id="counted" type="number" min="0" step="0.01" inputmode="decimal" value="${t.expected}" required></label>
+      <div class="pay-result" id="diffBox"></div>
+      <label class="field">ملاحظات (اختياري)<input id="closeNote" placeholder="مثال: فرق ١٠ ج.م فكة"></label>
+    </div>
+    <div class="dlg-foot"><button class="btn primary" id="doClose">${icon('check')} إغلاق الوردية</button><button type="button" class="btn" id="cancel">إلغاء</button></div></form>`;
+  const diff = () => {
+    const c = Number($('#counted').value || 0), d2 = Math.round((c - t.expected) * 100) / 100;
+    const box = $('#diffBox');
+    box.className = 'pay-result ' + (d2 === 0 ? 'ok' : d2 < 0 ? 'due' : 'change');
+    box.innerHTML = d2 === 0 ? `<span>${icon('check')} مطابق للمتوقع</span><b>0.00 ج.م</b>`
+      : d2 < 0 ? `<span>${icon('warn')} نقص في الدرج</span><b>${money(-d2)} ج.م</b>`
+      : `<span>${icon('info')} زيادة في الدرج</span><b>${money(d2)} ج.م</b>`;
+    hydrateIcons(box);
+    return d2;
+  };
+  $('#counted').oninput = diff;
+  $('#cancel').onclick = $('#cancelX').onclick = () => d.close();
+  $('#doClose').onclick = async () => {
+    try {
+      const r = await api(`/shifts/${cur.open.id}/close`, 'POST', { counted_cash: Number($('#counted').value || 0), note: $('#closeNote').value });
+      d.close();
+      toast(`اتقفلت الوردية. المتوقع ${money(r.expected_cash)} والمعدود ${money(r.counted_cash)} ج.م`);
+      await reload();
+    } catch (e) { toast(e.message, true); }
+  };
+  diff();
+  d.showModal();
 }
 function receipt(s) {
   const d = $('#dlg');
+  const paid = s.paid === undefined || s.paid === null ? s.total : s.paid;
+  const change = Math.round((paid - s.total) * 100) / 100;
   d.innerHTML = `<div class="dlg-head"><h2>تم البيع بنجاح</h2><button class="x" id="closeDlg">${icon('x')}</button></div>
-    <div class="dlg-body receipt"><div class="success-ring">${icon('check')}</div><div style="text-align:center" class="muted">فاتورة رقم #${s.id}${s.customer ? ' · ' + esc(s.customer) : ''}</div>
+    <div class="dlg-body receipt"><div class="success-ring">${icon('check')}</div><div style="text-align:center" class="muted">فاتورة رقم #${s.id}${s.customer ? ' · ' + esc(s.customer) : ''} · ${esc(s.created_at || '')}</div>
     ${s.items.map((i) => `<div class="r-line"><span>${esc(i.name)} × ${i.qty}</span><b>${money(i.price * i.qty)} ج.م</b></div>`).join('')}
-    <div class="r-total"><span>الإجمالي</span><span>${money(s.total)} ج.م</span></div></div>
+    ${s.discount ? `<div class="r-line"><span class="muted">الخصم</span><b style="color:var(--amber)">− ${money(s.discount)} ج.م</b></div>` : ''}
+    <div class="r-total"><span>الإجمالي</span><span>${money(s.total)} ج.م</span></div>
+    <div class="r-line"><span class="muted">طريقة الدفع</span><b>${PAY_LABELS[s.payment_method] || 'كاش'}</b></div>
+    <div class="r-line"><span class="muted">المدفوع</span><b>${money(paid)} ج.م</b></div>
+    ${change > 0 ? `<div class="r-line"><span class="muted">الباقي للعميل</span><b>${money(change)} ج.م</b></div>` : ''}
+    ${change < 0 ? `<div class="r-line"><span class="muted">متبقي على العميل</span><b style="color:var(--amber)">${money(-change)} ج.م</b></div>` : ''}</div>
     <div class="dlg-foot"><button class="btn primary" id="newSale">${icon('plus')} بيع جديد</button><button class="btn" id="printR">${icon('print')} طباعة</button></div>`;
   $('#closeDlg').onclick = $('#newSale').onclick = () => d.close();
   $('#printR').onclick = () => window.print();
@@ -315,8 +469,9 @@ function receipt(s) {
 /* ---------- sales & returns ---------- */
 async function sales() {
   const list = await api('/sales');
-  $('#sales').innerHTML = list.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>التاريخ (UTC)</th><th>العميل</th><th>الكاشير</th><th>الأصناف</th><th>الإجمالي</th><th></th></tr></thead><tbody>
-    ${list.map((s) => `<tr><td><b>#${s.id}</b></td><td class="num-cell">${esc(s.created_at)}</td><td>${esc(s.customer || '-')}</td><td>${esc(s.cashier || '-')}</td><td>${s.items}</td>
+  $('#sales').innerHTML = list.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>التاريخ</th><th>العميل</th><th>الكاشير</th><th>الدفع</th><th>الإجمالي</th><th></th></tr></thead><tbody>
+    ${list.map((s) => `<tr><td><b>#${s.id}</b></td><td class="num-cell">${esc(s.created_at)}</td><td>${esc(s.customer || '-')}</td><td>${esc(s.cashier || '-')}</td>
+    <td><span class="tag ${s.payment_method === 'cash' ? 'ok' : 'near'}">${PAY_LABELS[s.payment_method] || 'كاش'}</span>${s.due > 0 ? ` <span class="tag low">آجل ${money(s.due)}</span>` : ''}</td>
     <td class="num-cell"><b>${money(s.total)} ج.م</b>${s.refunded ? ` <span class="tag near">مرتجع ${money(s.refunded)}</span>` : ''}</td>
     <td><button class="btn sm" data-inv="${s.id}">عرض الفاتورة</button></td></tr>`).join('')}</tbody></table></div>`
     : `<div class="card">${empty('receipt', 'لا توجد فواتير بعد', 'أول عملية بيع هتظهر هنا', `<br><button class="btn primary" id="goPos">${icon('cart')} بيع جديد</button>`)}</div>`;
@@ -330,9 +485,14 @@ function invoiceDialog(s) {
   const d = $('#dlg');
   const fullyReturned = s.items.every((i) => i.returned >= i.qty);
   d.innerHTML = `<div class="dlg-head"><h2>فاتورة #${s.id}</h2><button class="x" id="closeDlg">${icon('x')}</button></div>
-    <div class="dlg-body receipt"><div class="muted">${esc(s.created_at)} UTC${s.customer ? ' · ' + esc(s.customer) : ''}${s.cashier ? ' · الكاشير: ' + esc(s.cashier) : ''}</div>
+    <div class="dlg-body receipt"><div class="muted">${esc(s.created_at)}${s.customer ? ' · ' + esc(s.customer) : ''}${s.cashier ? ' · الكاشير: ' + esc(s.cashier) : ''}</div>
     ${s.items.map((i) => `<div class="r-line"><span>${esc(i.name)} × ${i.qty}${i.returned ? ` <span class="tag near">مرتجع ${i.returned}</span>` : ''}<div class="sub muted">تشغيلة ${esc(i.batch_no)}</div></span><b>${money(i.price * i.qty)} ج.م</b></div>`).join('')}
+    ${s.discount ? `<div class="r-line"><span class="muted">الخصم</span><b style="color:var(--amber)">− ${money(s.discount)} ج.م</b></div>` : ''}
     <div class="r-total"><span>الإجمالي</span><span>${money(s.total)} ج.م</span></div>
+    <div class="r-line"><span class="muted">طريقة الدفع</span><b>${PAY_LABELS[s.payment_method] || 'كاش'}</b></div>
+    <div class="r-line"><span class="muted">المدفوع</span><b>${money(s.paid === undefined || s.paid === null ? s.total : s.paid)} ج.م</b></div>
+    ${s.change_due > 0 ? `<div class="r-line"><span class="muted">الباقي للعميل</span><b>${money(s.change_due)} ج.م</b></div>` : ''}
+    ${s.due > 0 ? `<div class="r-line"><span class="muted">متبقي على العميل (آجل)</span><b style="color:var(--amber)">${money(s.due)} ج.م</b></div>` : ''}
     ${s.refunded ? `<div class="r-line"><span class="muted">إجمالي المرتجع</span><b style="color:var(--amber)">− ${money(s.refunded)} ج.م</b></div>
     <div class="r-total"><span>الصافي</span><span>${money(s.total - s.refunded)} ج.م</span></div>` : ''}</div>
     <div class="dlg-foot"><button class="btn" id="printR">${icon('print')} طباعة</button>
@@ -484,10 +644,11 @@ function dialog(title, html, onSubmit, okText = 'حفظ') {
   };
   d.showModal(); const first = form.querySelector('input'); if (first) first.focus();
 }
-function confirmBox(title, text, onYes) {
+function confirmBox(title, text, onYes, yesText = 'نعم، احذف', yesIcon = 'trash', yesClass = 'btn danger') {
   const d = $('#dlg');
-  d.innerHTML = `<div class="dlg-head"><h2>${title}</h2></div><div class="dlg-body"><p class="muted">${text}</p></div>
-    <div class="dlg-foot"><button class="btn danger" id="yes">${icon('trash')} نعم، احذف</button><button class="btn" id="no">إلغاء</button></div>`;
+  // Titles/bodies carry data (medicine names etc.), so they are always escaped, never trusted as HTML.
+  d.innerHTML = `<div class="dlg-head"><h2>${esc(title)}</h2></div><div class="dlg-body"><p class="muted">${esc(text)}</p></div>
+    <div class="dlg-foot"><button class="${yesClass}" id="yes">${icon(yesIcon)} ${yesText}</button><button class="btn" id="no">إلغاء</button></div>`;
   $('#no').onclick = () => d.close();
   $('#yes').onclick = async () => { try { await onYes(); d.close(); } catch (e) { toast(e.message, true); } };
   d.showModal();
@@ -504,7 +665,7 @@ function medForm(m, reload) {
   async (f) => { await api(m.id ? '/medicines/' + m.id : '/medicines', m.id ? 'PUT' : 'POST', f); toast(m.id ? 'تم تحديث الدواء' : 'تمت إضافة الدواء. استلم له دفعة ليظهر في المخزون'); await reload(); });
 }
 function batchForm(m, reload) {
-  const min = new Date().toISOString().slice(0, 10);
+  const min = cairoToday();
   dialog('استلام دفعة', `<p class="muted" style="margin:6px 0 0">${esc(m.name)} · لاستلام أكثر من صنف بفاتورة واحدة استخدم صفحة المشتريات</p>
     <div class="two-col"><label class="field">الكمية *<input name="qty" type="number" min="1" required></label>
     <label class="field">تاريخ الانتهاء *<input name="expiry" type="date" min="${min}" required></label></div>
@@ -516,19 +677,89 @@ function batchForm(m, reload) {
 }
 
 /* ---------- alerts ---------- */
+const WRITEOFF_REASONS = ['منتهي الصلاحية', 'سحب من الرف قبل الانتهاء', 'تالف أو مكسور', 'مرتجع للمورد', 'سبب آخر'];
+function writeoffForm(r, reload) {
+  const max = r.qty;
+  dialog(`${icon('trash')} سحب / إتلاف دفعة`, `
+    <p style="margin:0 0 2px"><b>${esc(r.name)}</b><div class="muted" style="font-size:12.5px;margin-top:2px">تشغيلة ${esc(r.batch_no)} · تنتهي ${esc(r.expiry)}</div></p>
+    <div class="two-col">
+      <label class="field">الكمية المسحوبة *<input id="woQty" name="qty" type="number" min="1" max="${max}" step="1" value="${max}" required></label>
+      <label class="field">السبب *<select name="reason">${WRITEOFF_REASONS.map((x) => `<option>${x}</option>`).join('')}</select></label>
+    </div>
+    <label class="field">ملاحظة (اختياري)<input name="note" maxlength="120" placeholder="مثال: تلف أثناء التخزين"></label>
+    <div class="hint" id="woHint"></div>`,
+  async (f) => {
+    const res = await api(`/batches/${r.id}/writeoff`, 'POST', { qty: Number(f.qty), reason: f.reason, note: f.note });
+    toast(res.remaining
+      ? `تم سحب ${res.qty} وحدة (${money(res.cost)} ج.م)، باقي ${res.remaining} في الدفعة`
+      : `تم سحب ${res.qty} وحدة (${money(res.cost)} ج.م) والتنبيه اتشال`);
+    await reload(); refreshBadge();
+  }, 'تأكيد السحب');
+  const q = $('#woQty'), hint = $('#woHint');
+  if (q && hint) {
+    const paint = () => {
+      const n = Math.max(0, Math.min(Number(q.value) || 0, max));
+      hint.innerHTML = `هيتشال من المخزون <b>${n}</b> وحدة بقيمة <b>${money(n * r.cost)} ج.م</b>، وتكلفة الوحدة <b>${money(r.cost)} ج.م</b>. `
+        + (n < max ? `يفضل <b>${max - n}</b> وحدة في الدفعة.` : 'الدفعة كلها هتتقفل والتنبيه هيختفي.');
+    };
+    q.oninput = paint; paint();
+  }
+}
+
 async function alerts() {
-  const a = await api('/alerts');
-  const section = (title, ic, color, tag, rows, row) => `<div class="card"><div class="alert-head"><span class="ico ${color}">${icon(ic)}</span>${title}<span class="tag ${tag} count">${rows.length}</span></div>
-    ${rows.length ? `<div class="table-wrap" style="box-shadow:none"><table><tbody>${rows.map(row).join('')}</tbody></table></div>` : empty('check', 'كل شيء تمام', 'لا يوجد ما يحتاج تصرفًا هنا')}</div>`;
-  const bRow = (cls) => (r) => `<tr><td><b>${esc(r.name)}</b><div class="sub">تشغيلة ${esc(r.batch_no)}</div></td><td>${r.qty} وحدة</td><td><span class="tag ${cls}">${esc(r.expiry)} (${daysLeft(r.expiry) < 0 ? 'منذ ' + -daysLeft(r.expiry) : 'بعد ' + daysLeft(r.expiry)} يوم)</span></td></tr>`;
+  const [a, log] = await Promise.all([api('/alerts'), isAdmin() ? api('/writeoffs?limit=10') : Promise.resolve([])]);
+  const section = (title, ic, color, tag, rows, row, head, foot) => `<div class="card"><div class="alert-head"><span class="ico ${color}">${icon(ic)}</span>${title}<span class="tag ${tag} count">${rows.length}</span></div>
+    ${rows.length ? `<div class="table-wrap" style="box-shadow:none"><table class="alert-table">${head ? `<thead><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr></thead>` : ''}<tbody>${rows.map(row).join('')}</tbody></table></div>` : empty('check', 'كل شيء تمام', 'لا يوجد ما يحتاج تصرفًا هنا')}
+    ${rows.length && foot ? `<div class="alert-sum">${foot}</div>` : ''}</div>`;
+  const bHead = ['الصنف', 'كمية الدفعة', 'إجمالي المخزون السليم', 'الصلاحية', ''];
+  const bRow = (cls, action = 'سحب / إتلاف') => (r) => `<tr>
+    <td data-label="الصنف"><b>${esc(r.name)}</b><div class="sub">تشغيلة ${esc(r.batch_no)}</div></td>
+    <td data-label="كمية الدفعة"><span class="tag ${cls}">${r.qty} وحدة</span><div class="sub">في هذه الدفعة</div></td>
+    <td data-label="إجمالي المخزون السليم"><b>${r.total_stock}</b> وحدة<div class="sub">كل الدفعات السليمة</div></td>
+    <td data-label="الصلاحية"><span class="tag ${cls}">${esc(r.expiry)} (${daysLeft(r.expiry) < 0 ? 'منذ ' + -daysLeft(r.expiry) : 'بعد ' + daysLeft(r.expiry)} يوم)</span></td>
+    <td class="act-cell">${isAdmin() ? `<button class="btn sm danger" data-wo="${r.id}">${icon('trash')} ${action}</button>` : ''}</td></tr>`;
+  const totals = (rows) => rows.reduce((s, r) => ({ qty: s.qty + r.qty, cost: s.cost + r.qty * (r.cost || 0) }), { qty: 0, cost: 0 });
+  const ex = totals(a.expired), ne = totals(a.nearExpiry);
+  const logCard = isAdmin() ? `<div class="card"><div class="alert-head"><span class="ico blue">${icon('clock')}</span>سجل السحب والإتلاف<span class="tag info count">${log.length}</span></div>
+    ${log.length ? `<div class="table-wrap" style="box-shadow:none"><table class="alert-table log-table"><thead><tr><th>التاريخ</th><th>الصنف</th><th>الكمية</th><th>القيمة</th><th>السبب</th><th>بواسطة</th><th></th></tr></thead><tbody>
+      ${log.map((w) => `<tr class="${w.reversed_at ? 'is-reversed' : ''}">
+        <td data-label="التاريخ"><span dir="ltr">${esc((w.created_at || '').slice(0, 16))}</span></td>
+        <td data-label="الصنف"><b>${esc(w.medicine)}</b><div class="sub">تشغيلة ${esc(w.batch_no || '-')}${w.expiry ? ' · ' + esc(w.expiry) : ''}</div></td>
+        <td data-label="الكمية">${w.qty} وحدة</td>
+        <td data-label="القيمة">${money(w.cost)} ج.م</td>
+        <td data-label="السبب">${esc(w.reason)}${w.note ? `<div class="sub">${esc(w.note)}</div>` : ''}</td>
+        <td data-label="بواسطة">${esc(w.username || '-')}</td>
+        <td class="act-cell">${w.reversed_at ? '<span class="tag info">تم التراجع</span>' : `<button class="btn sm" data-undo="${w.id}">${icon('rotate')} تراجع</button>`}</td></tr>`).join('')}
+    </tbody></table></div>` : empty('box', 'لسه مفيش عمليات سحب', 'أي دفعة تسحبها أو تتلفها هتتسجل هنا بكميتها وقيمتها واللي عملها')}</div>` : '';
   $('#alerts').innerHTML = `<div class="alert-sections">
-    ${section('منتهية الصلاحية، اسحبها من الرف', 'warn', 'red', 'low', a.expired, bRow('low'))}
-    ${section(`تنتهي خلال ${a.nearDays} يومًا`, 'clock', 'amber', 'near', a.nearExpiry, bRow('near'))}
-    ${section('مخزون منخفض', 'box', 'blue', 'info', a.lowStock, (r) => `<tr><td><b>${esc(r.name)}</b></td><td>المتاح <b>${r.stock}</b> من حد ${r.min_stock}</td><td>${isAdmin() ? `<button class="btn sm" data-recv="${r.id}">${icon('down')} استلام دفعة</button>` : ''}</td></tr>`)}</div>`;
+    ${section('منتهية الصلاحية، اسحبها من الرف', 'warn', 'red', 'low', a.expired, bRow('low'), bHead,
+      `إجمالي الدفعات المنتهية: <b>${ex.qty}</b> وحدة · تكلفة <b>${money(ex.cost)} ج.م</b>`)}
+    ${section(`تنتهي خلال ${a.nearDays} يومًا`, 'clock', 'amber', 'near', a.nearExpiry, bRow('near', 'سحب'), bHead,
+      `إجمالي القارب على الانتهاء: <b>${ne.qty}</b> وحدة · تكلفة <b>${money(ne.cost)} ج.م</b>`)}
+    ${section('مخزون منخفض', 'box', 'blue', 'info', a.lowStock, (r) => `<tr><td><b>${esc(r.name)}</b></td><td>المتاح <b>${r.stock}</b> من حد ${r.min_stock}</td><td>${isAdmin() ? `<button class="btn sm" data-recv="${r.id}">${icon('down')} استلام دفعة</button>` : ''}</td></tr>`)}
+    ${logCard}</div>`;
   const root = $('#alerts');
   root.onclick = async (e) => {
-    const b = e.target.closest('[data-recv]'); if (!b) return;
-    const meds = await api('/medicines'); batchForm(meds.find((m) => m.id === Number(b.dataset.recv)), alerts);
+    const recv = e.target.closest('[data-recv]');
+    if (recv) {
+      const meds = await api('/medicines');
+      batchForm(meds.find((m) => m.id === Number(recv.dataset.recv)), alerts);
+      return;
+    }
+    const wo = e.target.closest('[data-wo]');
+    if (wo) {
+      const r = a.expired.concat(a.nearExpiry).find((x) => x.id === Number(wo.dataset.wo));
+      if (r) writeoffForm(r, alerts);
+      return;
+    }
+    const un = e.target.closest('[data-undo]');
+    if (un) {
+      confirmBox('تراجع عن عملية السحب؟', 'الكمية هترجع للدفعة تاني، ولو الدفعة منتهية التنبيه هيرجع.', async () => {
+        await api(`/writeoffs/${un.dataset.undo}/undo`, 'POST', {});
+        toast('تم التراجع ورجعت الكمية للدفعة');
+        await alerts(); refreshBadge();
+      }, 'نعم، تراجع', 'rotate', 'btn primary');
+    }
   };
 }
 

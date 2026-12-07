@@ -39,11 +39,16 @@ const meds = [
 db.exec('BEGIN');
 // Demo users: the admin from the environment, plus a demo cashier (seller role).
 const adminUser = process.env.ADMIN_USER || 'admin';
-const adminPassword = process.env.ADMIN_PASSWORD || 'demo1234';
+const adminPassword = process.env.ADMIN_PASSWORD;
+if (!adminPassword) {
+  console.error('[PharmaCare seed] ADMIN_PASSWORD is required (e.g. ADMIN_PASSWORD=\'choose-a-password\' npm run seed).');
+  process.exit(1);
+}
+const cashierPassword = process.env.DEMO_PASSWORD || require('node:crypto').randomBytes(9).toString('base64url');
 const saltA = crypto.randomBytes(16).toString('hex');
 const admin = db.prepare('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)').run(adminUser, hash(adminPassword, saltA), saltA, 'admin');
 const saltC = crypto.randomBytes(16).toString('hex');
-db.prepare('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)').run('cashier', hash('demo1234', saltC), saltC, 'seller');
+db.prepare('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)').run('cashier', hash(cashierPassword, saltC), saltC, 'seller');
 // Demo suppliers.
 const sup1 = db.prepare('INSERT INTO suppliers (name, phone, company) VALUES (?,?,?)').run('الشركة العربية للأدوية', '02-23456789', 'المخازن المركزية');
 const sup2 = db.prepare('INSERT INTO suppliers (name, phone, company) VALUES (?,?,?)').run('مخازن المهندس للجملة', '01001234567', '');
@@ -139,4 +144,4 @@ if (lastLine) {
 db.exec('COMMIT');
 db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('demo','1')").run();
 console.log(`Seeded ${meds.length} demo medicines, a week of demo sales, 2 suppliers, ${custNames.length} customers, 2 purchase invoices and 1 return.`);
-console.log('Demo logins: admin / (ADMIN_PASSWORD or demo1234), cashier / demo1234 (seller role).');
+console.log(`Seed logins: ${adminUser} / (the ADMIN_PASSWORD you passed), cashier / ${cashierPassword} (seller role).`);

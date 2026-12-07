@@ -35,9 +35,9 @@ ADMIN_PASSWORD='choose-a-password' npm start
 # open http://localhost:3000   (admin user: admin)
 ```
 
-Without `ADMIN_PASSWORD` it falls back to the demo password `demo1234` and prints a warning. Do not use that in real use. The seed also creates a demo seller account `cashier` / `demo1234`.
+There is no built-in default password. `npm run seed` requires `ADMIN_PASSWORD` (and creates a demo seller `cashier` whose password comes from `DEMO_PASSWORD`, or a random one printed once). If you start without `ADMIN_PASSWORD` on an empty database, the server generates a random admin password and saves it to `كلمة-المرور-الأولى.txt` next to the database file.
 
-Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_USER` (`admin`), `ADMIN_PASSWORD`.
+Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_USER` (`admin`), `ADMIN_PASSWORD`, `DEMO_PASSWORD` (seed only).
 
 Databases created by v1 open cleanly in v2: the new columns and tables are added automatically on start.
 

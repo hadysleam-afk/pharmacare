@@ -11,14 +11,26 @@ const adminUser = process.env.ADMIN_USER || 'admin';
 let adminPassword = process.env.ADMIN_PASSWORD || null;
 
 const db = openDb(dbFile);
+const hasUsers = db.prepare('SELECT 1 FROM users LIMIT 1').get();
 if (!adminPassword) {
-  const hasUsers = db.prepare('SELECT 1 FROM users LIMIT 1').get();
   if (!hasUsers) {
     // No password configured and an empty database: generate a random one instead of a known default.
     adminPassword = require('node:crypto').randomBytes(12).toString('base64url');
     const f = path.join(path.dirname(dbFile), 'كلمة-المرور-الأولى.txt');
     try { fs.mkdirSync(path.dirname(dbFile), { recursive: true }); fs.writeFileSync(f, `admin / ${adminPassword}\nغيّرها بعد أول دخول\n`); } catch {}
     console.warn(`[PharmaCare] First run: admin password is ${adminPassword} (also saved in ${f}). Change it after login.`);
+  }
+}
+
+/* Demo instances run on an ephemeral disk: an empty database after a restart gets the demo data back. */
+if (!hasUsers && process.env.DEMO_MODE === '1') {
+  try {
+    require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'seed.js')], {
+      env: { ...process.env, ADMIN_PASSWORD: adminPassword },
+      stdio: 'inherit',
+    });
+  } catch (e) {
+    console.error('[PharmaCare] Demo seed failed:', e.message);
   }
 }
 

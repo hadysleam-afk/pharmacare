@@ -330,3 +330,8 @@ input.invalid { border-color:var(--red); }
 .ledger-table table th, .ledger-table table td { padding:9px 11px; font-size:13px; }
 .ledger-table table td .sub { font-size:11.5px; color:var(--muted); font-weight:600; }
 .ledger-table table .tag { font-size:11px; padding:2px 7px; }
+
+/* credit */
+.credit { margin:26px 0 0; text-align:center; color:var(--muted); font-size:12.5px; letter-spacing:.2px; }
+.credit-art { margin:6px 0 0; color:rgba(255,255,255,.72); font-size:13px; }
+@media (max-width:560px) { .credit { font-size:12px; margin-top:20px; } }

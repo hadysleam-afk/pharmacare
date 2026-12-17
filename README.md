@@ -1,91 +1,90 @@
-# PharmaCare 💊
+# PharmaCare — Arabic pharmacy management and point of sale
 
-نظام متكامل لإدارة صيدلية صغيرة: مخزون وتشغيلات وصلاحية، نقطة بيع، مرتجعات، عملاء وموردون وفواتير شراء، تقارير، وصلاحيات مستخدمين (Arabic RTL web app).
-A complete small-pharmacy management system. Node.js + SQLite, **zero npm dependencies**.
+![Dashboard](docs/screenshots/dashboard.png)
 
-> **Demo data notice / تنبيه:** the data created by `npm run seed` is **fake demo data** (common generic medicine names, made-up prices, stock, batches, suppliers, customers and sales). It is not medical advice and not a real pharmacy's records. Add your own data before using it for real.
+[![Live demo](https://img.shields.io/badge/live%20demo-pharmacare--demo.onrender.com-0f766e)](https://pharmacare-demo.onrender.com)
+[![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933)](https://nodejs.org/)
+[![SQLite](https://img.shields.io/badge/SQLite-built--in-003b57)](https://sqlite.org/)
 
-## What it does / المميزات
+A complete small-pharmacy system in one Node.js process: stock by batch with expiry dates, a barcode point of sale that sells first-expiry-first, returns, customers, suppliers, purchase invoices, reports and role-based users.
 
-- **Inventory with batches (تشغيلات):** each medicine has batches with expiry date, quantity and cost.
-- **FEFO selling:** a sale takes stock from the batch that expires first. Expired batches are never sold.
-- **Point of sale:** search by name, generic name or barcode, build an invoice, checkout. Overselling is blocked and the sale is atomic (all or nothing). The customer field autocompletes from saved customers and registers new names automatically.
-- **Returns (مرتجعات):** partial or full returns per invoice line. Stock goes back on the shelf only if the batch is still valid; expired stock is written off, never resold. The invoice shows returned quantities and the net total.
-- **Customers (العملاء):** a customer register with phone and notes, auto-created at checkout, with each customer's invoices, total spend and last visit.
-- **Suppliers (الموردون):** supplier records with company and phone, their purchase invoices and totals.
-- **Purchase invoices (المشتريات):** multi-line purchase invoices; every line creates a stock batch linked to the invoice and supplier. Suppliers are auto-created from the invoice when new.
-- **Users & roles (مستخدمون وصلاحيات):** admin and seller accounts with hashed passwords (PBKDF2). The seller sells, registers returns and views alerts and customers; only the admin manages stock, purchases, suppliers, reports, exports and users. Every sale, return and purchase records who did it. You cannot lock out the last admin.
-- **Reports (التقارير):** sales report for any date range: net sales, invoices, returns, estimated profit (sales − returns − cost of goods sold), daily chart, top sellers and sales by category, with presets (today / 7 days / 30 days / this month).
-- **Excel export (تصدير):** sales (any range), inventory and purchases as CSV files that open correctly in Excel (UTF-8 BOM, Arabic headers).
-- **Alerts:** expired batches, batches expiring in 60 days, low stock per medicine (custom threshold). Every batch row shows both the quantity in that batch and the medicine's total valid stock on the shelf, plus the value of what is about to be lost.
-- **Write-offs (سحب / إتلاف):** the admin withdraws all or part of a batch with a reason (expired, damaged, returned to supplier, other). The quantity leaves stock, the alert and the sidebar badge clear, the expired-loss figure on the dashboard drops, and the operation is logged with quantity, value, reason and who did it. A wrong entry can be undone from the log. Sellers cannot write off.
-- **Dashboard:** hero with today's sales, 7-day sales chart, stock-health donut, attention banner for expired/low stock, top sellers.
-- **Faster flows:** barcode + Enter adds to the invoice, +/- quantity, receipt after each sale (printable), inventory filters (low / expiring / expired), `/` focuses search, form validation and toasts.
-- **Responsive:** sidebar on desktop, scrollable bottom navigation on phones.
+**Live demo:** [pharmacare-demo.onrender.com](https://pharmacare-demo.onrender.com) — demo login `admin` / `demo1234`, sample data only. The free server sleeps, so the first load can take up to a minute.
 
-## Run
+---
 
-Requires Node.js 22.13 or newer (uses the built-in `node:sqlite`).
+## The problem
+
+A small pharmacy's stock is not a number, it is a pile of batches: the same medicine bought three times at three prices, each batch with its own expiry date. Sell the wrong box and the pharmacy either loses money on an expired strip or sells a medicine that expires next week. Meanwhile the owner still needs a daily sales figure, a supplier trail, and a record of who sold what.
+
+PharmaCare models the batch as the unit of stock. Selling takes from the batch that expires first, expired batches are never sold, and every alert, write-off and report is computed from real batch quantities rather than from a hand-kept spreadsheet.
+
+---
+
+## What it does
+
+- **Inventory with batches** — each medicine holds batches with expiry date, quantity and cost; the stock list shows both the batch quantity and the medicine's total sound stock.
+- **FEFO selling** — the point of sale takes stock from the earliest-expiring batch, blocks overselling, and commits a sale atomically.
+- **Point of sale** — search by name, generic name or barcode, build an invoice, print a receipt; a barcode scanner works as a keyboard, so a scan plus Enter adds the item.
+- **Returns** — partial or full returns per invoice line; stock goes back only if the batch is still valid, otherwise it is written off.
+- **Expiry and low-stock alerts** — expired batches, batches expiring within 60 days, low stock per medicine, with the value at risk.
+- **Write-offs** — the admin withdraws all or part of a batch with a reason, the alert clears, the loss is logged, and a mistake can be undone from the log.
+- **Customers and suppliers** — customer register with invoices and totals, suppliers with their purchase invoices; purchase invoices create the batches.
+- **Users and roles** — admin and seller with hashed passwords; only the admin manages stock, purchases, suppliers, reports, exports and users, and the last admin cannot be locked out.
+- **Reports and export** — sales for any date range with returns and estimated profit, top sellers, sales by category, and Excel-friendly CSV exports.
+- **Cairo time and a 2 AM accounting day** — a sale at 12:30 AM belongs to the previous day, the way a late-night pharmacy actually works.
+- **Local install** — runs on the pharmacy's own PC with a single SQLite file, backups kept for the last 14 days, and one-click Windows start scripts.
+
+### Security
+
+- PBKDF2 password hashing, server sessions that expire after 12 hours, lockout after repeated failures.
+- Security headers (CSP, `X-Frame-Options`, `nosniff`), parameterised SQL, escaped output.
+- No secrets in the repository; configuration comes from environment variables.
+- Automated tests cover the sale, return and purchase flows, batch rules and role enforcement.
+
+---
+
+## Stack
+
+| Layer | Choice |
+| --- | --- |
+| Server | Node.js 22.13+, built-in `node:sqlite`, **zero npm dependencies** |
+| Front end | Hand-written HTML, CSS and JavaScript, Arabic RTL, responsive |
+| Storage | One SQLite file next to the app |
+| Tests | `node:test` |
+
+---
+
+## Run it locally
+
+Requires Node.js 22.13 or newer (it uses the built-in `node:sqlite`).
 
 ```bash
-git clone <this repo>
+git clone https://github.com/hadysleam-afk/pharmacare.git
 cd pharmacare
-npm run seed        # optional: loads demo medicines, sales, suppliers, customers and users
+npm run seed        # optional: demo medicines, sales, suppliers, customers and users
 ADMIN_PASSWORD='choose-a-password' npm start
-# open http://localhost:3000   (admin user: admin)
-```
-
-There is no built-in default password. `npm run seed` requires `ADMIN_PASSWORD` (and creates a demo seller `cashier` whose password comes from `DEMO_PASSWORD`, or a random one printed once). If you start without `ADMIN_PASSWORD` on an empty database, the server generates a random admin password and saves it to `كلمة-المرور-الأولى.txt` next to the database file.
-
-Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_USER` (`admin`), `ADMIN_PASSWORD`, `DEMO_PASSWORD` (seed only).
-
-Databases created by v1 open cleanly in v2: the new columns and tables are added automatically on start.
-
-## Test
-
-```bash
+# http://localhost:3000   (admin user: admin)
 npm test
 ```
 
-16 tests cover auth, validation, CRUD, batch rules, FEFO, overselling, atomic rollback, expired stock, users and role enforcement, last-admin protection, customers, suppliers and purchase invoices (stock effect, totals, validation), returns (restock, over-return block, expired-batch write-off), batch write-offs (partial, full, validation, admin-only, log, undo), sales reports and CSV exports. The UI was also exercised end to end in headless Chrome (sale, return and purchase flows included).
+Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_USER` (`admin`), `ADMIN_PASSWORD`, `DEMO_PASSWORD` (seed only).
 
-## Honest limits / حدود النسخة الحالية
+---
 
-- In-memory sessions (restart = login again). No HTTPS (put it behind a reverse proxy for real use). Single pharmacy, no branches.
-- Profit in reports is an estimate: cost of sold items is taken from their batch costs, and return shipping/handling costs are not modeled.
-- Export is CSV (opens in Excel), not a native .xlsx workbook.
-- No barcode scanner integration (a USB scanner that types the code into the search box works).
-- The UI loads the Cairo font from Google Fonts when online and falls back to system fonts offline.
-- Prices are in EGP in the UI. Invoice times are shown in UTC.
-- It does not check drug interactions or prescriptions. It is an inventory and sales tool only.
+## Author
 
-## Structure
+**Hady Sleam** — full-stack developer (Node.js, Laravel, SQL).
 
-```
-server.js      entry point       app.js         API + static server
-db.js          SQLite schema     seed.js        demo data (fake)
-public/        Arabic RTL UI     public/app.js  core + POS + sales + inventory
-public/pages.js  customers, suppliers, purchases, reports, users
-test/          node:test suite
-```
+- GitHub: [@hadysleam-afk](https://github.com/hadysleam-afk)
+- Portfolio: [hady-portfolio.pages.dev](https://hady-portfolio.pages.dev)
+- LinkedIn: [hady-sleam](https://www.linkedin.com/in/hady-sleam/)
 
-License: MIT
+---
 
-## v2.1 — استيراد المخزون وتحسينات الأمان والباركود
+## Honest limits
 
-- **استيراد المخزون من Excel/CSV**: من صفحة المخزون ← «استيراد Excel/CSV». يقبل ملفات xlsx وCSV (UTF-8)، مع قالب جاهز للتنزيل. معاينة كاملة قبل التنفيذ: يوضح الأدوية الجديدة والموجودة (مطابقة بالباركود ثم بالاسم) والأخطاء صفًا بصف. الصف الذي يحوي كمية وتاريخ انتهاء يُسجَّل كتشغيلة بتكلفتها وموردها.
-- **تدفق باركود أسرع في الكاشير**: بحث فوري من الخادم (24 نتيجة كحد أقصى)، مطابقة الباركود الدقيقة بفهرس، ذاكرة مؤقتة للمسحات المتكررة، ورسالة واضحة للباركود غير المسجل مع زر لإضافته كدواء جديد (للمدير).
-- **أمان**: حد لمحاولات الدخول (10 محاولات / 10 دقائق لكل IP)، جلسات تنتهي بعد 12 ساعة، رؤوس أمان (CSP، X-Frame-Options، nosniff...)، وكلمات المرور مبعثرة بـ PBKDF2.
-
-### تشغيل آمن
-عيّن `ADMIN_PASSWORD` قبل الاستخدام الحقيقي، وغيّر كلمة مرور الكاشير الافتراضية من صفحة المستخدمين.
-
-### التوقيت واليوم المحاسبي
-كل الأوقات المخزّنة والمطبوعة بتوقيت القاهرة، واليوم المحاسبي بيتصفّر الساعة ٢:٠٠ صباحًا (فاتورة ١٢:٣٠ بالليل بتتحسب على اليوم اللي قبله).
-
-قواعد البيانات القديمة (قبل الإصدار اللي بيحفظ توقيت القاهرة) كانت بتخزّن التوقيت العالمي UTC، فأول مرة السيرفر يفتح قاعدة بيانات فيها بيانات قديمة بيعمل مرة واحدة:
-1. نسخة احتياطية جانب القاعدة باسم `pharmacare.db.pre-cairo-<التاريخ>.bak`
-2. يحوّل كل التوقيتات من UTC لتوقيت القاهرة بقواعد التوقيت الصيفي الحقيقية (ساعتين شتاءً، ثلاث ساعات صيفًا)
-3. يعلّم القاعدة بـ `tz_mode = cairo` في جدول `settings` فمايتكررش التحويل تاني
-
-لو حبيت ترجّع البيانات زي ما كانت: وقّف السيرفر، رجّع ملف النسخة الاحتياطية مكان القاعدة، وشغّله تاني.
+- Single pharmacy, no branches.
+- In-memory sessions: a restart means signing in again.
+- No HTTPS of its own — put it behind a reverse proxy for real use.
+- Demo data resets when the free demo instance restarts; a real install keeps its SQLite file.
+- The Windows start scripts have not yet been tested on a real Windows machine.

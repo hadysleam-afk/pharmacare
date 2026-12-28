@@ -764,5 +764,19 @@ async function alerts() {
 }
 
 hydrateIcons();
-fetch('/api/meta').then((r) => r.json()).then((m) => { if (m.demo) { $('#demoHint').classList.remove('hidden'); $('#demoBanner').classList.remove('hidden'); } }).catch(() => {});
-if (token) start(); else $('#login').classList.remove('hidden');
+// A demo build opens straight into the dashboard as the demo admin. Everything behind it is
+// the same session, roles and permissions as a normal sign-in; the login form is only shown
+// when the demo session is refused (or on a real install).
+fetch('/api/meta').then((r) => r.json()).then(async (m) => {
+  if (!m.demo) { if (!token) $('#login').classList.remove('hidden'); return; }
+  $('#demoHint').classList.remove('hidden');
+  $('#demoBanner').classList.remove('hidden');
+  if (token) return;
+  try {
+    const s = await api('/demo-session', 'POST', {});
+    token = s.token; me = { username: s.username, role: s.role };
+    sessionStorage.setItem('token', token); sessionStorage.setItem('username', me.username); sessionStorage.setItem('role', me.role);
+    start();
+  } catch { $('#login').classList.remove('hidden'); }
+}).catch(() => { if (!token) $('#login').classList.remove('hidden'); });
+if (token) start();

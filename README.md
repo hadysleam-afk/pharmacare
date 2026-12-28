@@ -2,13 +2,13 @@
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
-[![Live demo](https://img.shields.io/badge/live%20demo-pharmacare--demo.onrender.com-0f766e)](https://pharmacare-demo.onrender.com)
+[![Live demo](https://img.shields.io/badge/live%20demo-pharmacare--demo--one.vercel.app-0f766e)](https://pharmacare-demo-one.vercel.app)
 [![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933)](https://nodejs.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-built--in-003b57)](https://sqlite.org/)
 
 A complete small-pharmacy system in one Node.js process: stock by batch with expiry dates, a barcode point of sale that sells first-expiry-first, returns, customers, suppliers, purchase invoices, reports and role-based users.
 
-**Live demo:** [pharmacare-demo.onrender.com](https://pharmacare-demo.onrender.com) — demo login `admin` / `demo1234`, sample data only. The free server sleeps, so the first load can take up to a minute.
+**Live demo:** [pharmacare-demo-one.vercel.app](https://pharmacare-demo-one.vercel.app) — opens straight into the dashboard as the demo admin (`admin` / `demo1234` if you sign out), sample data only.
 
 ---
 

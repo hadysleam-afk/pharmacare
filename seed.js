@@ -42,9 +42,12 @@ function seed(db, opts = {}) {
   ];
   db.exec('BEGIN');
   // Demo users: the admin from the environment, plus a demo cashier (seller role).
-  const saltA = crypto.randomBytes(16).toString('hex');
+  // Fixed salts, so every demo instance hashes the same demo logins the same way and a session
+  // issued by one instance is recognised by another. Real installs never use this seed.
+  const demoSalt = (name) => crypto.createHash('sha256').update('pharmacare-demo:' + name).digest('hex').slice(0, 32);
+  const saltA = demoSalt(adminUser);
   const admin = db.prepare('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)').run(adminUser, hash(adminPassword, saltA), saltA, 'admin');
-  const saltC = crypto.randomBytes(16).toString('hex');
+  const saltC = demoSalt('cashier');
   db.prepare('INSERT INTO users (username, pass_hash, salt, role) VALUES (?,?,?,?)').run('cashier', hash(cashierPassword, saltC), saltC, 'seller');
   // Demo suppliers.
   const sup1 = db.prepare('INSERT INTO suppliers (name, phone, company) VALUES (?,?,?)').run('الشركة العربية للأدوية', '02-23456789', 'المخازن المركزية');

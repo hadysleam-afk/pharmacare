@@ -54,7 +54,24 @@ const newSalt = () => crypto.randomBytes(16).toString('hex');
 
 function createApp({ db, adminUser, adminPassword }) {
   const sessions = new Map(); // token -> { user: {id, username, role}, exp: epochMs }
+  const revoked = new Set(); // tokens logged out on this process
   const SESSION_TTL = 12 * 3600 * 1000; // 12 hours, sliding
+  // Tokens are signed, so a host that runs more than one process (or serverless instance) can
+  // accept a session it did not issue itself. The map is still the first stop, so logging out
+  // still kills the token here. Set SESSION_SECRET to keep sessions across restarts.
+  const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  const sessionSig = (payload) => crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  // Bumped by a restore: every token issued before it stops working, on every instance.
+  const sessionEpoch = () => (one("SELECT value FROM settings WHERE key = 'session_epoch'") || {}).value || '0';
+  function issueSession(user) {
+    const exp = Date.now() + SESSION_TTL;
+    const row = one('SELECT pass_hash FROM users WHERE id = ?', user.id);
+    const h = row ? crypto.createHash('sha256').update(row.pass_hash).digest('hex').slice(0, 16) : '';
+    const body = Buffer.from(JSON.stringify({ u: user.id, n: user.username, r: user.role, e: exp, v: sessionEpoch(), h })).toString('base64url');
+    const token = `${body}.${sessionSig(body)}`;
+    sessions.set(token, { user, exp });
+    return token;
+  }
   const loginFails = new Map(); // ip -> { n, resetAt }
   const LOGIN_MAX_FAILS = 10, LOGIN_WINDOW = 10 * 60 * 1000;
 
@@ -80,10 +97,26 @@ function createApp({ db, adminUser, adminPassword }) {
   }
   function getSession(token) {
     const s = sessions.get(token);
-    if (!s) return null;
-    if (s.exp < Date.now()) { sessions.delete(token); return null; }
-    s.exp = Date.now() + SESSION_TTL; // sliding renewal
-    return s.user;
+    if (s) {
+      if (s.exp < Date.now()) { sessions.delete(token); return null; }
+      s.exp = Date.now() + SESSION_TTL; // sliding renewal
+      return s.user;
+    }
+    // Issued by another process: check the signature instead of turning the user away.
+    const raw = String(token || '');
+    if (revoked.has(raw)) return null;
+    const dot = raw.indexOf('.');
+    if (dot < 1) return null;
+    const body = raw.slice(0, dot), sig = raw.slice(dot + 1), want = sessionSig(body);
+    if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return null;
+    let payload;
+    try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+    if (!payload || !payload.e || payload.e < Date.now()) return null;
+    if (String(payload.v || '0') !== String(sessionEpoch())) return null; // a restore happened since
+    const u = one('SELECT id, username, role, active, pass_hash FROM users WHERE id = ?', payload.u);
+    if (!u || !u.active || u.role !== payload.r) return null; // removed, disabled or demoted since
+    if (payload.h !== crypto.createHash('sha256').update(u.pass_hash).digest('hex').slice(0, 16)) return null; // password changed since
+    return { id: u.id, username: u.username, role: u.role };
   }
   setInterval(() => {
     const now = Date.now();
@@ -978,6 +1011,7 @@ function createApp({ db, adminUser, adminPassword }) {
       }
     });
     sessions.clear(); // restored accounts differ; force everyone to log in again
+    run("INSERT OR REPLACE INTO settings (key, value) VALUES ('session_epoch', ?)", String(Date.now()));
     return { ok: true };
   }
 
@@ -1253,9 +1287,19 @@ function createApp({ db, adminUser, adminPassword }) {
         const user = checkLogin(b.username, b.password);
         if (!user) { loginFailed(ip); throw new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة'); }
         loginFails.delete(ip);
-        const token = crypto.randomBytes(24).toString('hex');
-        sessions.set(token, { user, exp: Date.now() + SESSION_TTL });
+        const token = issueSession(user);
         return send(res, 200, { token, username: user.username, role: user.role });
+      }
+      // Demo builds open straight into the dashboard: a real session for the demo admin, and
+      // nothing at all when the demo flag is off (a pharmacy install never serves this).
+      if (url.pathname === '/api/demo-session' && req.method === 'POST') {
+        const row = one("SELECT value FROM settings WHERE key = 'demo'");
+        const demoUser = one("SELECT id FROM users WHERE username = 'cashier'"); // seeded demo DBs created before the settings flag
+        if (!(process.env.DEMO_MODE === '1' || (row && row.value === '1') || demoUser)) throw new HttpError(404, 'غير موجود');
+        const demoAdmin = one('SELECT id, username, role FROM users WHERE username = ? AND active = 1', adminUser);
+        if (!demoAdmin) throw new HttpError(404, 'غير موجود');
+        const token = issueSession(demoAdmin);
+        return send(res, 200, { token, username: demoAdmin.username, role: demoAdmin.role });
       }
       const auth = (req.headers.authorization || '').replace(/^Bearer /, '');
       const user = getSession(auth);
@@ -1264,6 +1308,7 @@ function createApp({ db, adminUser, adminPassword }) {
       // Revoke the token on the server so a copied token cannot outlive the logout.
       if (url.pathname === '/api/logout' && req.method === 'POST') {
         sessions.delete(auth);
+        revoked.add(auth); // a signed token must not come back to life through the signature check
         return send(res, 200, { ok: true });
       }
 

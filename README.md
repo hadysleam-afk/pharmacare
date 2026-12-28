@@ -71,6 +71,20 @@ Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_U
 
 ---
 
+## Deploy the demo on Vercel
+
+The repo also deploys as a Vercel project: `api/[...all].js` answers every `/api/*` call and `public/` is served as static files. Vercel only allows writes in `/tmp`, so each function instance creates its own database there and seeds it with the demo data on first use (`DEMO_MODE=1`); the same app code runs unchanged.
+
+```bash
+npm run start:vercel   # same entry point, on http://localhost:3000
+```
+
+Environment variables on the Vercel project: `DEMO_MODE=1`, `ADMIN_USER`, `ADMIN_PASSWORD`, `DEMO_PASSWORD`.
+
+Because every instance keeps its own `/tmp` file, two instances can show slightly different demo data, and data written on one instance is not visible on another. That is fine for a demo and wrong for real use — a real pharmacy installs it locally, see `دليل-التشغيل.md`.
+
+---
+
 ## Author
 
 **Hady Sleam** — full-stack developer (Node.js, Laravel, SQL).

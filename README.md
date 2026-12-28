@@ -73,15 +73,17 @@ Environment variables: `PORT` (3000), `DB_FILE` (`data/pharmacare.db`), `ADMIN_U
 
 ## Deploy the demo on Vercel
 
-The repo also deploys as a Vercel project: `api/[...all].js` answers every `/api/*` call and `public/` is served as static files. Vercel only allows writes in `/tmp`, so each function instance creates its own database there and seeds it with the demo data on first use (`DEMO_MODE=1`); the same app code runs unchanged.
+`build.js` writes the Vercel Build Output: one Node function that runs this app unchanged, with `public/` bundled next to it and every request routed to it.
 
 ```bash
-npm run start:vercel   # same entry point, on http://localhost:3000
+node build.js
+npx vercel deploy --prebuilt --prod    # first time: npx vercel link
+npm run start:vercel                   # same entry point locally, on http://localhost:3000
 ```
 
 Environment variables on the Vercel project: `DEMO_MODE=1`, `ADMIN_USER`, `ADMIN_PASSWORD`, `DEMO_PASSWORD`.
 
-Because every instance keeps its own `/tmp` file, two instances can show slightly different demo data, and data written on one instance is not visible on another. That is fine for a demo and wrong for real use — a real pharmacy installs it locally, see `دليل-التشغيل.md`.
+Vercel allows writes only in `/tmp`, and `/tmp` belongs to one function instance and disappears with it. So each instance creates its own database on first use and seeds it with the demo data. That is fine for a demo, and wrong for real use: two instances can show different demo data, and a signed-in session lives in one instance's memory, so a request that lands on another instance sends the browser back to the login screen. A real pharmacy installs PharmaCare locally, see `دليل-التشغيل.md`.
 
 ---
 

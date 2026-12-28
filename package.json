@@ -10,7 +10,7 @@
     "start": "node server.js",
     "seed": "node seed.js",
     "test": "node --test test/*.test.js",
-    "start:vercel": "node \"api/[...all].js\""
+    "start:vercel": "node api/index.js"
   },
   "license": "MIT"
 }

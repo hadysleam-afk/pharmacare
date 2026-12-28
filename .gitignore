@@ -5,3 +5,5 @@ node_modules/
 *.db-shm
 .env
 data/
+.vercel
+.env*

@@ -8,7 +8,7 @@
 
 A complete small-pharmacy system in one Node.js process: stock by batch with expiry dates, a barcode point of sale that sells first-expiry-first, returns, customers, suppliers, purchase invoices, reports and role-based users.
 
-**Live demo:** [pharmacare-demo-one.vercel.app](https://pharmacare-demo-one.vercel.app) — opens straight into the dashboard as the demo admin (`admin` / `demo1234` if you sign out), sample data only.
+**Live demo:** [pharmacare-demo-one.vercel.app](https://pharmacare-demo-one.vercel.app) — opens straight into the dashboard as the demo admin (the admin password is set on the deployment with `ADMIN_PASSWORD`; there is no default), sample data only.
 
 ---
 

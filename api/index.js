@@ -21,8 +21,15 @@ const { seed } = require('../seed');
 
 const DB_FILE = process.env.DB_FILE || '/tmp/pharmacare/pharmacare.db';
 const ADMIN_USER = process.env.ADMIN_USER || 'admin';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'demo1234';
-const DEMO_PASSWORD = process.env.DEMO_PASSWORD || 'demo1234';
+/* There is no built-in password here. A default written into this repository is a password
+   anyone can read, so this entry point refuses to start without ADMIN_PASSWORD instead of
+   falling back to a published one. DEMO_PASSWORD (the cashier account) stays optional:
+   seed.js generates a random password for it when the variable is not set. */
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const DEMO_PASSWORD = process.env.DEMO_PASSWORD || '';
+if (!ADMIN_PASSWORD) {
+  throw new Error('ADMIN_PASSWORD is required (the demo admin password) — there is no default.');
+}
 
 /* The router sends the real path in a header (and in __path), because a routed request
    reaches the function as /index instead of the URL the browser asked for. */

@@ -81,7 +81,9 @@ npx vercel deploy --prebuilt --prod    # first time: npx vercel link
 npm run start:vercel                   # same entry point locally, on http://localhost:3000
 ```
 
-Environment variables on the Vercel project: `DEMO_MODE=1`, `ADMIN_USER`, `ADMIN_PASSWORD`, `DEMO_PASSWORD`.
+Environment variables on the Vercel project: `DEMO_MODE=1`, `ADMIN_USER`, `ADMIN_PASSWORD` (required — the app refuses to start without it), `DEMO_PASSWORD` (optional; the cashier password is generated when it is unset).
+
+Security: this repository contains no password. `ADMIN_PASSWORD` is set per deployment, and the login hint, the README and the Arabic run guide no longer print one.
 
 Vercel allows writes only in `/tmp`, and `/tmp` belongs to one function instance and disappears with it. So each instance creates its own database on first use and seeds it with the demo data. That is fine for a demo, and wrong for real use: two instances can show different demo data, and a signed-in session lives in one instance's memory, so a request that lands on another instance sends the browser back to the login screen. A real pharmacy installs PharmaCare locally, see `دليل-التشغيل.md`.
 
